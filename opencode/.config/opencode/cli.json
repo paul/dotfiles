@@ -19,7 +19,7 @@
   "animations": true,
   "attention": {
     "notifications": true,
-    "sound": true
+    "sound": false
   },
   "keybinds": {
     "agent.cycle": "tab",
