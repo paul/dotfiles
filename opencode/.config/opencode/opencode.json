@@ -134,18 +134,18 @@
       "resource": "amazon-bedrock",
       "effect": "deny"
     },
-    {
-      "action": "provider.use",
-      "resource": "opencode",
-      "effect": "deny"
-    }, // prefer opencode-go
+    // {
+    //   "action": "provider.use",
+    //   "resource": "opencode",
+    //   "effect": "deny"
+    // }, // prefer opencode-go
     {
       "action": "provider.use",
       "resource": "github-copilot",
       "effect": "deny"
     },
   ],
-  "provider": {
+  "providers": {
     "openai": {},
     "opencode-go": {}
   },
