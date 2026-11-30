@@ -124,8 +124,8 @@ export default class ProjectTree extends View {
     // worktree appears under its project instead of jumping there.
     this.shown = new Set(spaces().map((s) => s.id));
     this.born = {};
-    this.pressed = null; // space being dragged
-    this.over = null; // space it would land at
+    this.drag = null; // { kind, id, group, over }
+    this.topItems = {}; // "top:<machine>" -> the items last drawn there
     this.machines = [];
     this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
     for (const state of Object.values(this.reconnecting)) state.busy = false;
@@ -507,7 +507,8 @@ export default class ProjectTree extends View {
     return pr?.title ?? (w.tabs ?? []).find((c) => c.named)?.name ?? branch;
   }
 
-  // machine -> { projects: [{ name, repo, rows }], loose: rows }, rows: { w, g, branch, pr, ticket }.
+  // machine -> { projects: [{ name, repo, rows }], loose: rows, items }, rows: { w, g, branch, pr, ticket }.
+  // `items`: projects and loose spaces in Herdr's space order, so a drag (space.move) sticks.
   tree() {
     const sp = spaces(), ps = panes();
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
@@ -526,10 +527,15 @@ export default class ProjectTree extends View {
       if (!host.projects.has(g.repo)) host.projects.set(g.repo, { name: g.name, repo: g.repo, rows: [] });
       host.projects.get(g.repo).rows.push(row);
     }
+    const pos = new Map(sp.map((w, i) => [w.id, i]));
     const out = new Map();
     for (const [m, host] of hosts) {
-      const projects = [...host.projects.values()].sort((a, b) => a.name.localeCompare(b.name));
-      out.set(m, { projects, loose: host.loose });
+      const projects = [...host.projects.values()];
+      const items = [
+        ...projects.map((p) => ({ key: `p:${p.repo}`, p, rows: p.rows })),
+        ...host.loose.map((r) => ({ key: `s:${r.w.id}`, r, rows: [r] })),
+      ].sort((a, b) => pos.get(a.rows[0].w.id) - pos.get(b.rows[0].w.id));
+      out.set(m, { projects, loose: host.loose, items });
     }
     return out;
   }
@@ -544,7 +550,7 @@ export default class ProjectTree extends View {
     };
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     return [null, ...remote].flatMap((m) => {
-      const host = tree.get(m) ?? { projects: [], loose: [] };
+      const host = tree.get(m) ?? { projects: [], loose: [], items: [] };
       const repair = this.reconnecting[m];
       const machine = this.machines.find(k => k.name === m) ?? repair?.machine;
       const connected = !m || machine?.state === "connected";
@@ -579,7 +585,7 @@ export default class ProjectTree extends View {
       if (!collapsed && rebuilt) return [head];
       const cell = collapsed ? railCell : (el) => el;
       if (folded) return [cell(head)];
-      const rows = [...host.projects.flatMap((p) => p.rows), ...host.loose];
+      const rows = host.items.flatMap((i) => i.rows);
       if (!rows.length) {
         const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
           .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -591,10 +597,12 @@ export default class ProjectTree extends View {
         return [cell(head), loading(m) ? loadingRow(m) : cell(empty)];
       }
       if (collapsed) return [cell(head), ...rows.map((r) => this.compact(r, t))];
+      const group = `top:${m}`;
+      this.topItems[group] = host.items;
+      const order = host.items.map((i) => i.key);
       return [
         head,
-        ...host.projects.flatMap((p) => this.project(p, m, t)),
-        ...host.loose.flatMap((r) => this.space(r, t, 0, `loose:${m}`)),
+        ...host.items.map((i) => i.p ? this.project(i.p, m, t, group, order) : this.space(i.r, t, 0, group, order)),
       ];
     });
   }
@@ -607,7 +615,7 @@ export default class ProjectTree extends View {
       .child(svg(ICON(`chevron-${folded ? "right" : "down"}`)).size(10));
   }
 
-  project(p, m, t) {
+  project(p, m, t, group, order) {
     const key = `p:${p.repo}`;
     const folded = this.treeFolded.has(key);
     const status = urgent(p.rows.map((r) => r.w.status));
@@ -615,7 +623,7 @@ export default class ProjectTree extends View {
     const head = h_flex().id(`project-${id}`).h(28).flex_none().pl(4).pr(6).gap(6).items_center().rounded(7).mt(2)
       .cursor_pointer().hover(s => s.bg(t.hover))
       .tooltip("Right-click: open a worktree")
-      .on_click((_e, cx) => this.toggle(key, cx))
+      .on_mouse_down("left", () => this.press("top", key, group))
       .on_mouse_down("right", () => openOverlay({ mod: "worktree", kind: "dialog", width: 560, height: 480, props: { space: p.rows[0].w.id, action: "open" } }))
       .child(this.chevron(key, folded, t))
       .child(h_flex().size(18).flex_none().rounded(5).bg(hue(p.name)).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child([...p.name][0]?.toUpperCase() ?? "?"))
@@ -623,9 +631,13 @@ export default class ProjectTree extends View {
       .when(folded && (status === "blocked" || status === "done" || status === "working"), el => el.child(this.status(status, t, `project-${id}`)))
       .child(div().id(`project-open-${id}`).flex_none().px(4).rounded(4).text_color(t.dim).hover(s => s.bg(t.raised).text_color(t.foreground))
         .tooltip("New space on main")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { cx.stop_propagation(); this.newSpace(p, m, cx); })
         .child("+"));
-    return [head, ...(folded ? [] : p.rows.flatMap((r) => this.space(r, t, 1, p.repo)))];
+    const spaceOrder = spaces().map((s) => s.id);
+    return this.draggable(v_flex().id(`project-block-${id}`).flex_none().gap(1), t, "top", key, group, order)
+      .child(head)
+      .when(!folded, (el) => el.children(p.rows.map((r) => this.space(r, t, 1, p.repo, spaceOrder))));
   }
 
   pill(id, text, color, t, tip, onClick) {
@@ -637,19 +649,75 @@ export default class ProjectTree extends View {
       .child(text);
   }
 
-  // A release lands where the drop line shows, even off the rows (below the last
-  // space): `over` keeps the last space hovered in the dragged one's group.
-  drop(cx) {
-    const from = this.pressed, over = this.over;
-    this.pressed = this.over = null;
-    if (from !== null && over !== null && from !== over) run("space.move", { id: from, index: spaces().findIndex((s) => s.id === over) + 1 });
-    else if (from !== null && from === over) run("space.select", { id: from });
-    cx.notify();
+  press(kind, id, group) {
+    this.drag = { kind, id, group, over: id };
   }
 
-  // depth 1: under a project; 0: straight under its machine (no repo).
-  // A drag reorders spaces within `group` only.
-  space({ w, g, branch, pr, ticket }, t, depth, group) {
+  draggable(el, t, kind, id, group, order) {
+    const d = this.drag?.kind === kind ? this.drag : null;
+    const from = order.indexOf(d?.id), here = order.indexOf(id);
+    return el.relative()
+      .when(d?.id === id && d.over !== id, (el) => el.opacity(0.5))
+      .when(Boolean(d) && d.over === id && d.id !== id, (el) => el.child(
+        div().absolute().left(0).right(0).h(2).bg(t.accent)
+          .when(from < here, (line) => line.bottom(-1))
+          .when(from > here, (line) => line.top(-1))))
+      .on_mouse_move((_e, cx) => {
+        const d = this.drag;
+        if (d?.kind !== kind) return;
+        const over = d.group === group ? id : null;
+        if (d.over !== over) { d.over = over; cx.notify(); }
+      });
+  }
+
+  // A release lands where the drop line shows, even off the rows (below the last
+  // one): `over` keeps the last block hovered in the dragged one's group.
+  // A release where the press was is a click.
+  drop(cx) {
+    const d = this.drag;
+    this.drag = null;
+    if (!d) return;
+    cx.notify();
+    if (d.over === null) return;
+    if (d.kind === "tab") {
+      const w = spaces().find((s) => s.id === d.group);
+      if (d.over !== d.id) run("tab.move", { id: d.id, index: (w?.tabs ?? []).findIndex((c) => c.id === d.over) + 1 });
+      else {
+        if (!w?.active) run("space.select", { id: d.group });
+        run("tab.select", { id: d.id });
+      }
+    } else if (d.kind === "space") {
+      if (d.over !== d.id) run("space.move", { id: d.id, index: spaces().findIndex((s) => s.id === d.over) + 1 });
+      else run("space.select", { id: d.id });
+    } else if (d.over === d.id) {
+      if (d.id.startsWith("p:")) this.toggle(d.id, cx);
+      else run("space.select", { id: d.id.slice(2) });
+    } else this.moveItem(d);
+  }
+
+  // Each space.move shifts later indexes, so the batch is replayed on a copy.
+  moveItem(d) {
+    const items = [...(this.topItems[d.group] ?? [])];
+    const from = items.findIndex((i) => i.key === d.id), to = items.findIndex((i) => i.key === d.over);
+    if (from < 0 || to < 0) return;
+    const [item] = items.splice(from, 1);
+    items.splice(items.findIndex((i) => i.key === d.over) + (from < to ? 1 : 0), 0, item);
+    const ids = items.flatMap((i) => i.rows.map((r) => r.w.id));
+    const mine = new Set(ids);
+    const order = spaces().map((s) => s.id);
+    let next = 0;
+    const target = order.map((id) => (mine.has(id) ? ids[next++] : id));
+    for (let i = 0; i < target.length; i++) {
+      const at = order.indexOf(target[i]);
+      if (at === i) continue;
+      run("space.move", { id: target[i], index: i + 1 });
+      order.splice(i, 0, order.splice(at, 1)[0]);
+    }
+  }
+
+  // depth 1: under a project ("space" drag); 0: straight under its machine, beside
+  // the projects ("top" drag).
+  space({ w, g, branch, pr, ticket }, t, depth, group, order) {
     const key = `s:${w.id}`;
     const folded = this.treeFolded.has(key);
     const on = w.active;
@@ -658,21 +726,20 @@ export default class ProjectTree extends View {
     const color = colors[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     const prColor = !pr ? null : pr.state === "MERGED" ? t.ansi5 : pr.state === "CLOSED" ? t.ansi1 : pr.isDraft ? t.muted : t.ansi2;
-    const order = spaces().map((s) => s.id);
-    const from = order.indexOf(this.pressed), here = order.indexOf(w.id);
+    const kind = depth ? "space" : "top", id = depth ? w.id : key;
     const head = h_flex().id(`space-${w.id}`).h(28).flex_none().pl(depth ? 22 : 4).pr(6).gap(6).items_center().rounded(7)
       .when(on, (el) => el.bg(t.selected))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
       .on_mouse_down("left", (e) => {
         if (e.click_count === 2) {
-          this.pressed = this.over = null;
+          this.drag = null;
           openOverlay({ mod: "prompt", kind: "dialog", width: 420, height: 210, props: {
             title: "Rename space", value: name, hint: "Empty: back to the automatic name.",
             command: { name: "space.rename", args: { id: w.id } },
           } });
           return;
         }
-        this.pressed = w.id; this.pressedGroup = group; this.over = w.id;
+        this.press(kind, id, group);
       })
       .on_mouse_down("right", () => openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id } } }))
       .child(this.chevron(key, folded, t))
@@ -685,34 +752,23 @@ export default class ProjectTree extends View {
         `${pr.isDraft ? "Draft · " : ""}${pr.state.toLowerCase()} · ${pr.title}`, () => openUrl(pr.url))));
     const ps = panes();
     // The space and its tabs move as one block, so the drop line goes above or below all of it.
-    return [v_flex().id(`space-block-${w.id}`).relative().flex_none().gap(1)
-      .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
-      .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
-        div().absolute().left(0).right(0).h(2).bg(t.accent)
-          .when(from < here, (line) => line.bottom(-1))
-          .when(from > here, (line) => line.top(-1))))
-      .on_mouse_move((_e, cx) => {
-        if (this.pressed === null) return;
-        const over = this.pressedGroup === group ? w.id : null;
-        if (this.over !== over) { this.over = over; cx.notify(); }
-      })
-      .on_mouse_up("left", (_e, cx) => this.drop(cx))
+    const tabOrder = (w.tabs ?? []).map((c) => c.id);
+    return this.draggable(v_flex().id(`space-block-${w.id}`).flex_none().gap(1), t, kind, id, group, order)
       .child(head)
-      .when(!folded, (el) => el.children((w.tabs ?? []).map((c) => this.tab(c, w, ps, t, depth))))];
+      .when(!folded, (el) => el.children((w.tabs ?? []).map((c) => this.tab(c, w, ps, t, depth, tabOrder))));
   }
 
-  tab(c, w, ps, t, depth) {
+  tab(c, w, ps, t, depth, order) {
     const program = ps.find(p => p.tab === c.id && p.program?.agent)?.program ?? ps.find(p => p.tab === c.id)?.program;
     const name = c.named ? c.name : program?.name ?? `Tab ${c.name}`;
     const on = w.active && c.active;
-    return h_flex().id(`tab-${c.id}`).h(24).flex_none().pl(depth ? 50 : 32).pr(6).gap(7).items_center().rounded(6).text_size(12.5)
+    return this.draggable(h_flex().id(`tab-${c.id}`), t, "tab", c.id, w.id, order).h(24).flex_none().pl(depth ? 50 : 32).pr(6).gap(7).items_center().rounded(6).text_size(12.5)
       .when(on, (el) => el.bg(t.raised))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
       .when(c.settled, (el) => el.opacity(0.6))
-      .on_mouse_down("left", (e) => { if (e.click_count === 2) run("tab.rename", { id: c.id }); })
-      .on_click(() => {
-        if (!w.active) run("space.select", { id: w.id });
-        run("tab.select", { id: c.id });
+      .on_mouse_down("left", (e) => {
+        if (e.click_count === 2) { this.drag = null; run("tab.rename", { id: c.id }); }
+        else this.press("tab", c.id, w.id);
       })
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: w.id } } }); })
       .child(program?.icon
@@ -751,7 +807,7 @@ export default class ProjectTree extends View {
   // agent.next / agent.prev follow the tree: machine, project, space, tab.
   orderAgents(tree) {
     const pos = new Map();
-    for (const host of tree.values()) for (const r of [...host.projects.flatMap((p) => p.rows), ...host.loose]) pos.set(r.w.id, pos.size);
+    for (const host of tree.values()) for (const r of host.items.flatMap((i) => i.rows)) pos.set(r.w.id, pos.size);
     const list = agents().map((a, i) => ({ a, i }));
     list.sort((x, y) => (pos.get(x.a.space) ?? 1e9) - (pos.get(y.a.space) ?? 1e9) || x.a.tab_index - y.a.tab_index || x.i - y.i);
     setAgentOrder(list.map(({ a }) => a.address));
@@ -773,7 +829,12 @@ export default class ProjectTree extends View {
     if (changed) setShared("space.colors", kept);
     const tree = this.tree();
     this.orderAgents(tree);
-    return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
+    return v_flex().id("root").size_full().min_h(0).bg(t.chrome).text_size(13)
+      .on_window_mouse_up("left", (_e, cx) => this.drop(cx))
+      // A release outside the window sends no event.
+      .on_window_mouse_move((e, cx) => {
+        if (this.drag && e.pressed_button !== "left") { this.drag = null; cx.notify(); }
+      })
       .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
         .when(collapsed, el => el.pl(0).pr(0).justify_center())
         .when(!collapsed, el => el.child("Projects"))
@@ -781,7 +842,6 @@ export default class ProjectTree extends View {
           .tooltip("New space")
           .on_click(() => run("space.new")).child(svg(ICON("plus")).size(14))))
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).gap(1).overflow_y_scrollbar().mode("always")
-        .on_mouse_up("left", (_e, cx) => this.drop(cx))
         .children(this.grouped(t, collapsed, tree)));
   }
 }
