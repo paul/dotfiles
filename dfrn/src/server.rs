@@ -89,7 +89,7 @@ struct GroupParams {
 
 #[derive(Deserialize)]
 struct FileParams {
-    path: String,
+    paths: Vec<String>,
 }
 
 impl Server {
@@ -275,19 +275,27 @@ impl Server {
         Ok(json!({"generation": generation}))
     }
 
-    /// Both sides of one file, for context lines, syntax and re-anchoring.
-    /// `null` for a side where the file does not exist.
+    /// Both sides of each file, for context lines, syntax and re-anchoring,
+    /// keyed by path. A side is `null` where the file does not exist.
     fn file_sides(&self, p: FileParams) -> anyhow::Result<Value> {
         let opened = self.opened.as_ref().context("call open first")?;
-        let git = &self.shared.git;
-        let path = p.path.as_bytes();
-        let sides = git.blobs(&[(opened.base.as_str(), path), (opened.head.as_str(), path)])?;
-        let binary = sides.iter().flatten().any(|b| b.contains(&0));
-        if binary {
-            return Ok(json!({"binary": true}));
+        let mut specs = Vec::with_capacity(p.paths.len() * 2);
+        for path in &p.paths {
+            specs.push((opened.base.as_str(), path.as_bytes()));
+            specs.push((opened.head.as_str(), path.as_bytes()));
         }
+        let blobs = self.shared.git.blobs(&specs)?;
         let text = |b: &Option<Vec<u8>>| b.as_ref().map(|b| String::from_utf8_lossy(b).into_owned());
-        Ok(json!({"old": text(&sides[0]), "new": text(&sides[1])}))
+        let mut out = serde_json::Map::new();
+        for (path, sides) in p.paths.iter().zip(blobs.chunks(2)) {
+            let side = if sides.iter().flatten().any(|b| b.contains(&0)) {
+                json!({"binary": true})
+            } else {
+                json!({"old": text(&sides[0]), "new": text(&sides[1])})
+            };
+            out.insert(path.clone(), side);
+        }
+        Ok(Value::Object(out))
     }
 }
 

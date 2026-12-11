@@ -124,9 +124,9 @@ fn open_carries_each_hunks_lines_and_file_sides_both_texts() {
         content["h1"]["removed"],
         json!(["{", "{", "{", "return x"])
     );
-    let sides = s.call("file_sides", json!({"path": "f.txt"}));
-    assert_eq!(sides["result"]["old"], json!(OLD));
-    assert_eq!(sides["result"]["new"], json!(NEW));
+    let sides = s.call("file_sides", json!({"paths": ["f.txt"]}));
+    assert_eq!(sides["result"]["f.txt"]["old"], json!(OLD));
+    assert_eq!(sides["result"]["f.txt"]["new"], json!(NEW));
 }
 
 #[test]
@@ -143,16 +143,16 @@ fn a_worktree_review_sees_uncommitted_and_untracked_work() {
         .map(|f| f["path"].as_str().unwrap())
         .collect();
     assert_eq!(files, vec!["f.txt", "new.txt"]);
-    let sides = s.call("file_sides", json!({"path": "new.txt"}));
-    assert_eq!(sides["result"]["old"], Value::Null);
-    assert_eq!(sides["result"]["new"], json!("fresh\n"));
+    let sides = s.call("file_sides", json!({"paths": ["new.txt"]}));
+    assert_eq!(sides["result"]["new.txt"]["old"], Value::Null);
+    assert_eq!(sides["result"]["new.txt"]["new"], json!("fresh\n"));
 }
 
 #[test]
 fn errors_come_back_on_the_request_and_the_server_stays_up() {
     let repo = fixture(None);
     let mut s = Serve::start(repo.path());
-    let bad = s.call("file_sides", json!({"path": "f.txt"}));
+    let bad = s.call("file_sides", json!({"paths": ["f.txt"]}));
     assert!(bad["error"].as_str().unwrap().contains("open first"));
     let open = s.call("open", json!({"range": ["nope..HEAD"]}));
     assert!(open["error"].is_string());
