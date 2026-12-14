@@ -3,10 +3,14 @@ local M = {}
 
 local MAX_LINES = 20000
 
+-- Marks bytes a query conceals, such as the `**` around bold Markdown.
+local CONCEAL = 0
+
 --- Tree-sitter captures for one side of a file, by 1-based line:
 --- { [lnum] = { {scol, ecol, hl, priority}, ... } }. Empty when the file
---- type has no parser.
-function M.syntax(path, lines)
+--- type has no parser. Concealed ranges carry hl `CONCEAL`; drop them for
+--- code with `M.code_syntax`.
+local function captures(path, lines)
   local out = {}
   if not lines or #lines == 0 or #lines > MAX_LINES then
     return out
@@ -37,6 +41,9 @@ function M.syntax(path, lines)
         local hl = "@" .. name .. "." .. tlang
         local prio = tonumber(metadata.priority or (metadata[id] and metadata[id].priority)) or 100
         local srow, scol, erow, ecol = node:range()
+        if name == "conceal" then
+          hl = CONCEAL
+        end
         for r = srow, erow do
           local text = lines[r + 1]
           if text then
@@ -52,6 +59,65 @@ function M.syntax(path, lines)
       end
     end
   end)
+  return out
+end
+
+--- Captures for code: concealed ranges are dropped, since code shows whole.
+function M.syntax(path, lines)
+  local out = captures(path, lines)
+  for _, caps in pairs(out) do
+    for i = #caps, 1, -1 do
+      if caps[i][3] == CONCEAL then
+        table.remove(caps, i)
+      end
+    end
+  end
+  return out
+end
+
+--- Markdown text as virt_text chunks, one list per line. Delimiters such as
+--- `**` and backticks are hidden, and each run stacks the base group under
+--- the captures that cover it.
+function M.markdown(lines, base)
+  local caps = captures("x.md", lines)
+  local out = {}
+  for i, text in ipairs(lines) do
+    local cs = caps[i] or {}
+    local cuts = { [0] = true, [#text] = true }
+    for _, c in ipairs(cs) do
+      cuts[c[1]], cuts[c[2]] = true, true
+    end
+    local pts = vim.tbl_keys(cuts)
+    table.sort(pts)
+    local chunks = {}
+    for k = 1, #pts - 1 do
+      local s, e = pts[k], pts[k + 1]
+      local cover, hidden = {}, false
+      for n, c in ipairs(cs) do
+        if c[1] <= s and c[2] >= e then
+          if c[3] == CONCEAL then
+            hidden = true
+          else
+            cover[#cover + 1] = { c[3], c[4], n }
+          end
+        end
+      end
+      if e > s and not hidden then
+        table.sort(cover, function(a, b)
+          if a[2] ~= b[2] then
+            return a[2] < b[2]
+          end
+          return a[3] < b[3]
+        end)
+        local hls = { base }
+        for _, c in ipairs(cover) do
+          hls[#hls + 1] = c[1]
+        end
+        chunks[#chunks + 1] = { text:sub(s + 1, e), hls }
+      end
+    end
+    out[i] = #chunks > 0 and chunks or { { "", base } }
+  end
   return out
 end
 

@@ -18,7 +18,8 @@ use differential_engine::grouping::{GroupingOptions, Progress};
 use differential_engine::lang::LanguageRegistry;
 use differential_engine::pipeline::resolve_picked;
 use differential_engine::plan::ReviewSource;
-use differential_engine::ports::{ObjectReader, RangeResolver};
+use differential_engine::EngineError;
+use differential_engine::ports::{GroupingCache, ObjectReader, RangeResolver};
 use differential_engine::store::{FsArtefactStore, FsGroupingCache, OsConfigSource};
 use differential_engine::{resolve_range, run_grouped_pipeline, run_pipeline};
 use serde::Deserialize;
@@ -239,28 +240,39 @@ impl Server {
                 let fetch = backend::fetch_command()?;
                 let backend =
                     backend::build(&shared.backend, &fetch, git.repo.root()).with_cancel(cancel);
-                let (cache, artefacts) = if p.fresh {
-                    (FsGroupingCache::disabled(), FsArtefactStore::disabled())
-                } else {
-                    (
-                        FsGroupingCache::for_repo(&git.repo)?,
-                        FsArtefactStore::for_repo(&git.repo)?,
-                    )
+                let artefacts = FsArtefactStore::for_repo(&git.repo)?;
+                // A model sometimes answers with broken JSON, and a second
+                // call usually does not. Neither attempt is cached unless it
+                // parses (see HeldCache).
+                let mut attempt = 0;
+                let grouped = loop {
+                    attempt += 1;
+                    let cache = HeldCache::new(FsGroupingCache::for_repo(&git.repo)?, p.fresh || attempt > 1);
+                    let run = run_grouped_pipeline(
+                        git,
+                        &source,
+                        &shared.config,
+                        &shared.langs,
+                        &shared.symbols,
+                        &GroupingOptions {
+                            backend: &backend,
+                            cache: &cache,
+                            artefacts: &artefacts,
+                            fetch: &fetch,
+                            progress: Some(&report),
+                        },
+                    );
+                    match run {
+                        Ok(out) => {
+                            cache.keep()?;
+                            break out;
+                        }
+                        Err(EngineError::GroupingParse { .. }) if attempt == 1 => {
+                            send(&out, &json!({"event": "progress", "params": {"generation": generation, "stage": "retrying"}}));
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                 };
-                let grouped = run_grouped_pipeline(
-                    git,
-                    &source,
-                    &shared.config,
-                    &shared.langs,
-                    &shared.symbols,
-                    &GroupingOptions {
-                        backend: &backend,
-                        cache: &cache,
-                        artefacts: &artefacts,
-                        fetch: &fetch,
-                        progress: Some(&report),
-                    },
-                )?;
                 let doc = grouped
                     .document
                     .ok_or_else(|| anyhow!("invariants failed:\n{}", grouped.report))?;
@@ -299,6 +311,94 @@ impl Server {
     }
 }
 
+/// The grouping cache, written only once the response has parsed.
+///
+/// The engine caches a model's response before it parses it, so one broken
+/// answer would replay on every later run (thepartly/differential#132).
+/// This holds the write until the caller calls `keep`. `skip_reads` makes a
+/// fresh call whose good answer still replaces the cached one.
+struct HeldCache {
+    inner: FsGroupingCache,
+    skip_reads: bool,
+    held: Mutex<Vec<(String, String)>>,
+}
+
+impl HeldCache {
+    fn new(inner: FsGroupingCache, skip_reads: bool) -> Self {
+        HeldCache {
+            inner,
+            skip_reads,
+            held: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn keep(&self) -> Result<(), EngineError> {
+        for (key, response) in self.held.lock().expect("cache lock").drain(..) {
+            self.inner.put(&key, &response)?;
+        }
+        Ok(())
+    }
+}
+
+impl GroupingCache for HeldCache {
+    fn get(&self, key: &str) -> Result<Option<String>, EngineError> {
+        if self.skip_reads {
+            return Ok(None);
+        }
+        self.inner.get(key)
+    }
+
+    fn put(&self, key: &str, response: &str) -> Result<(), EngineError> {
+        self.held
+            .lock()
+            .expect("cache lock")
+            .push((key.to_string(), response.to_string()));
+        Ok(())
+    }
+}
+
 fn lines(ls: &[Vec<u8>]) -> Vec<String> {
     ls.iter().map(|l| String::from_utf8_lossy(l).into_owned()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use differential_engine::gitio::Repo;
+
+    fn cache(dir: &std::path::Path) -> FsGroupingCache {
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        FsGroupingCache::for_repo(&Repo::open(dir).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_response_reaches_the_cache_only_when_kept() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let held = HeldCache::new(cache(dir.path()), false);
+        held.put("k", "broken").unwrap();
+        drop(held);
+        assert_eq!(cache(dir.path()).get("k").unwrap(), None);
+
+        let held = HeldCache::new(cache(dir.path()), false);
+        held.put("k", "good").unwrap();
+        held.keep().unwrap();
+        assert_eq!(cache(dir.path()).get("k").unwrap().as_deref(), Some("good"));
+    }
+
+    #[test]
+    fn a_fresh_run_ignores_the_cache_but_replaces_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        cache(dir.path()).put("k", "old").unwrap();
+        let held = HeldCache::new(cache(dir.path()), true);
+        assert_eq!(held.get("k").unwrap(), None);
+        held.put("k", "new").unwrap();
+        held.keep().unwrap();
+        assert_eq!(cache(dir.path()).get("k").unwrap().as_deref(), Some("new"));
+    }
 }

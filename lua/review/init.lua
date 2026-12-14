@@ -14,7 +14,7 @@ M.config = {
   layout = "unified",
   -- Unchanged lines shown around each hunk.
   context = 3,
-  sidebar_width = 44,
+  sidebar_width = 52,
   -- Group descriptions and comment threads wrap at this width, or at the
   -- pane's width when that is narrower (each pane in split layout).
   prose_width = 100,

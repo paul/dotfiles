@@ -233,7 +233,7 @@ end
 
 --- opts: layout ("unified"|"split"), context (lines), sides (fun(path) ->
 --- {old=lines|nil, new=lines|nil}), anchors ({ [group_id] = { [path] = {
---- {side, line}, ... } } }).
+--- {side, line}, ... } } }), groups (the groups to show; default all).
 function M.compose(model, opts)
   local b = setmetatable({
     model = model,
@@ -248,7 +248,7 @@ function M.compose(model, opts)
     group_rows = {},
   }, Builder)
   local anchors = opts.anchors or {}
-  for _, g in ipairs(model.groups) do
+  for _, g in ipairs(opts.groups or model.groups) do
     b.group_rows[g.id] = b:row({ kind = "group", group = g.id }, g.label)
     b:hunk_list(g, g.hunks, anchors[g.id] or {})
     if #g.folded > 0 then

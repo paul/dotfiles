@@ -4,9 +4,10 @@ Review a change in Neovim before you open the pull request.
 
 [differential](https://github.com/thepartly/differential) groups the hunks of the change by
 intent, rates each group (focus, skim or noise), and orders the groups so that a definition comes
-before its callers. review.nvim shows that plan as one buffer: a sidebar of groups, and the diff
-of each group under its description. Comment threads from `.code-review/` show in full under the
-lines they are about, on added or removed lines.
+before its callers. review.nvim shows one group at a time: its description, then its diff, file by
+file. The sidebar lists every group with its stats, and the files of the current group as a tree.
+Comment threads from `.code-review/` show in full under the lines they are about, on added or
+removed lines.
 
 ## Requirements
 
@@ -51,14 +52,17 @@ opts = { backend = "opencode", model = "claude-agent/sonnet" }
 - `:Review` reviews the branch and the uncommitted work against the merge-base with the default branch.
 - `:Review main..HEAD`, `:Review main...feature` or `:Review HEAD~3 HEAD` review a range.
 
-The diff shows at once. Grouping runs in the background, and the buffer regroups when it is done.
-A cached grouping returns at once.
+The whole change shows at once, in file order. Grouping runs in the background: a float in the
+corner of the diff shows the stage and the time so far. When it is done, the review switches to the
+first group. A cached grouping returns at once. If the model's answer is not valid JSON, dfrn asks
+once more, and caches only an answer that parses.
 
 | Key | Action |
 | --- | --- |
 | `]g` `[g` | Next or previous group |
+| `]f` `[f` | Next or previous file in the group |
 | `]c` `[c` | Next or previous hunk |
-| `]r` `[r` | Next or previous comment thread |
+| `]r` `[r` | Next or previous comment thread, into the next group at the end |
 | `gq` | All threads to the quickfix list |
 | `cc` | Comment on the line, or on the selected lines in visual mode |
 | `cr` | Reply to the thread on the line |
@@ -67,7 +71,7 @@ A cached grouping returns at once.
 | `za` | Open a fold: skim groups fold all but one example of each shape |
 | `gf` | Open the file at this line |
 | `R` | Group again, without the cache |
-| `<CR>` | In the sidebar: go to the group |
+| `<CR>` | In the sidebar: show the group, or jump to the file |
 | `q` | Close the review |
 | `g?` | List the keys |
 
@@ -82,7 +86,7 @@ require("review").setup({
   model = nil,             -- provider/model for opencode
   layout = "unified",      -- or "split"
   context = 3,             -- unchanged lines around each hunk
-  sidebar_width = 44,
+  sidebar_width = 52,
   prose_width = 100,       -- wrap width for descriptions and threads
   author = vim.env.USER,   -- your name on comments
   dfrn = nil,              -- path to dfrn; default is this checkout's build

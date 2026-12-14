@@ -1,5 +1,8 @@
--- The review tab: a sidebar of groups and one composed diff buffer (two in
--- split layout) holding every group in reading order.
+-- The review tab: a sidebar of groups, and the diff of the current group.
+--
+-- Each group has its own buffer (two in split layout), so quickfix entries
+-- and jumps can point into any group, and showing a group is showing its
+-- buffer.
 local compose = require("review.compose")
 local model_mod = require("review.model")
 local paint = require("review.paint")
@@ -14,25 +17,29 @@ local ns_side = vim.api.nvim_create_namespace("review.sidebar")
 
 ---@type table<integer, table> tabpage -> state
 M.states = {}
----@type table<integer, {state: table, side: string}> buffer -> state
+---@type table<integer, {state: table, side: string, group: string}> buffer -> owner
 local by_buf = {}
 
 local function hl_defaults()
   local links = {
-    ReviewGroupLine = "TabLineSel",
-    ReviewFileLine = "Folded",
+    ReviewGroupTitle = "Title",
     ReviewGap = "Comment",
-    ReviewDescription = "Comment",
+    ReviewMeta = "Comment",
+    ReviewProse = "Normal",
     ReviewAdd = "DiffAdd",
     ReviewDelete = "DiffDelete",
     ReviewAddText = "DiffText",
     ReviewDeleteText = "DiffText",
+    ReviewAddSign = "Added",
+    ReviewDeleteSign = "Removed",
     ReviewFiller = "NonText",
-    ReviewForeign = "Comment",
     ReviewLineNr = "LineNr",
+    ReviewFileRule = "WinSeparator",
+    ReviewFilePath = "Directory",
+    ReviewDir = "Comment",
+    ReviewCurrent = "CursorLine",
     ReviewThreadBorder = "FloatBorder",
     ReviewThreadAuthor = "Title",
-    ReviewThreadBody = "Normal",
     ReviewActionRequired = "DiagnosticWarn",
     ReviewWaitingReview = "DiagnosticInfo",
     ReviewResolved = "DiagnosticOk",
@@ -44,6 +51,9 @@ local function hl_defaults()
   for k, v in pairs(links) do
     vim.api.nvim_set_hl(0, k, { link = v, default = true })
   end
+  -- A file header is a band across the pane, so it needs a background.
+  local band = vim.api.nvim_get_hl(0, { name = "CursorLine", link = false })
+  vim.api.nvim_set_hl(0, "ReviewFileHeader", { bg = band.bg, bold = true, default = true })
 end
 
 local STATUS_HL = {
@@ -52,6 +62,7 @@ local STATUS_HL = {
   resolved = "ReviewResolved",
 }
 local EFFORT_HL = { focus = "ReviewFocus", skim = "ReviewSkim", noise = "ReviewNoise" }
+local DISPOSITION = { A = "added", D = "deleted", M = "modified" }
 
 local function split_text(text)
   if not text then
@@ -94,12 +105,59 @@ local function wrap(text, width)
 end
 M._wrap = wrap
 
--- Rows -----------------------------------------------------------------------
+--- Markdown prose, wrapped, as virt_lines with a fixed prefix on each line.
+local function prose(text, width, prefix)
+  local lines = wrap(text, width - vim.fn.strdisplaywidth(prefix[1]))
+  local out = {}
+  for i, chunks in ipairs(paint.markdown(lines, "ReviewProse")) do
+    out[i] = vim.list_extend({ { prefix[1], prefix[2] } }, chunks)
+  end
+  return out
+end
+
+-- Groups --------------------------------------------------------------------
+
+local function group_index(S, gid)
+  for i, g in ipairs(S.model.groups) do
+    if g.id == gid then
+      return i, g
+    end
+  end
+end
+
+local function current_group(S)
+  local _, g = group_index(S, S.current)
+  return g
+end
+
+--- Files, hunk count and +/- lines of a group, including folded hunks.
+local function group_stats(S, g)
+  local files, order = {}, {}
+  local added, removed = 0, 0
+  for _, list in ipairs({ g.hunks, g.folded }) do
+    for _, id in ipairs(list) do
+      local h = S.model.hunks[id]
+      if not files[h.file] then
+        files[h.file] = { added = 0, removed = 0 }
+        order[#order + 1] = h.file
+      end
+      files[h.file].added = files[h.file].added + #h.added
+      files[h.file].removed = files[h.file].removed + #h.removed
+      added, removed = added + #h.added, removed + #h.removed
+    end
+  end
+  table.sort(order, function(a, b)
+    return S.model.files[a].index < S.model.files[b].index
+  end)
+  return { files = files, order = order, hunks = #g.hunks + #g.folded, added = added, removed = removed }
+end
+
+-- Rows ------------------------------------------------------------------------
 
 --- The code location a row shows in a given buffer side.
 --- Returns { file, side = "old"|"new", line } or nil.
-local function locate(S, row, bufside)
-  local r = S.out.rows[row]
+local function locate(V, row, bufside)
+  local r = V.out.rows[row]
   if not r or not r.file then
     return nil
   end
@@ -117,18 +175,19 @@ local function locate(S, row, bufside)
   end
 end
 
-local function index_rows(S)
-  local idx = {}
+local function index_rows(V)
+  local idx, files = {}, {}
   local function add(file, side, line, row)
     if not line then
       return
     end
     local k = file .. "\0" .. side .. "\0" .. line
-    idx[k] = idx[k] or {}
-    table.insert(idx[k], row)
+    idx[k] = idx[k] or row
   end
-  for i, r in ipairs(S.out.rows) do
-    if r.kind == "pair" then
+  for i, r in ipairs(V.out.rows) do
+    if r.kind == "file" then
+      files[r.file] = files[r.file] or i
+    elseif r.kind == "pair" then
       if r.l.kind ~= "filler" then
         add(r.file, "old", r.l.line, i)
       end
@@ -144,23 +203,14 @@ local function index_rows(S)
       add(r.file, "old", r.old, i)
     end
   end
-  S.row_index = idx
+  V.row_index, V.file_rows = idx, files
 end
 
-local function find_row(S, file, side, line, group)
-  local rows = S.row_index[file .. "\0" .. side .. "\0" .. line]
-  if not rows then
-    return nil
-  end
-  for _, r in ipairs(rows) do
-    if S.out.rows[r].group == group then
-      return r
-    end
-  end
-  return rows[1]
+local function find_row(V, file, side, line)
+  return V.row_index[file .. "\0" .. side .. "\0" .. line]
 end
 
--- Threads --------------------------------------------------------------------
+-- Threads ---------------------------------------------------------------------
 
 local function hunk_distance(h, side, line)
   local lo, n
@@ -181,11 +231,10 @@ end
 local function place_threads(S)
   local group_of = {}
   for _, g in ipairs(S.model.groups) do
-    for _, id in ipairs(g.hunks) do
-      group_of[id] = g.id
-    end
-    for _, id in ipairs(g.folded) do
-      group_of[id] = g.id
+    for _, list in ipairs({ g.hunks, g.folded }) do
+      for _, id in ipairs(list) do
+        group_of[id] = g.id
+      end
     end
   end
   S.threads = threads.load(S.root)
@@ -225,32 +274,78 @@ end
 
 local function thread_box(p, width)
   local t = p.thread
-  local hl = STATUS_HL[t.status] or "ReviewThreadBody"
+  local hl = STATUS_HL[t.status] or "ReviewProse"
   local state = p.state == "moved" and " · moved" or ""
   local lines = {}
   for n, c in ipairs(t.comments) do
     local head = n == 1 and "╭ " or "├ "
     local tag = n == 1 and { { "  " .. t.status .. state, hl } } or {}
     lines[#lines + 1] = vim.list_extend(
-      { { head, "ReviewThreadBorder" }, { c.author, "ReviewThreadAuthor" }, { "  " .. c.time, "ReviewDescription" } },
+      { { head, "ReviewThreadBorder" }, { c.author, "ReviewThreadAuthor" }, { "  " .. c.time, "ReviewMeta" } },
       tag
     )
-    for _, l in ipairs(wrap(c.text, width - 4)) do
-      lines[#lines + 1] = { { "│ ", "ReviewThreadBorder" }, { l, "ReviewThreadBody" } }
-    end
+    vim.list_extend(lines, prose(c.text, width, { "│ ", "ReviewThreadBorder" }))
   end
   lines[#lines + 1] = { { "╰", "ReviewThreadBorder" } }
   return lines
 end
 
--- Rendering --------------------------------------------------------------------
+-- Windows and buffers -----------------------------------------------------------
 
-local function diff_buffers(S)
+--- The diff panes: { {side, win}, ... } in left-to-right order.
+local function panes(S)
   if S.layout == "split" then
-    return { { buf = S.bufs.left, side = "left", win = S.wins.left }, { buf = S.bufs.right, side = "right", win = S.wins.right } }
+    return { { side = "left", win = S.wins.left }, { side = "right", win = S.wins.right } }
   end
-  return { { buf = S.bufs.main, side = "main", win = S.wins.main } }
+  return { { side = "main", win = S.wins.main } }
 end
+
+local function sides_of(S)
+  return S.layout == "split" and { "left", "right" } or { "main" }
+end
+
+--- Cells the status column takes: "old new sign " in unified, "line sign "
+--- in each split pane. getwininfo's textoff lags a fresh window, so compute.
+local function gutter(S, side)
+  local w = S.numw or 4
+  return side == "main" and w * 2 + 4 or w + 3
+end
+
+--- Where prose wraps in a pane: the pane's text width, capped so a wide
+--- terminal does not stretch a paragraph across it.
+local function prose_width(S, side)
+  local win = S.wins[side]
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return S.opts.prose_width
+  end
+  local avail = vim.api.nvim_win_get_width(win) - gutter(S, side) - 1
+  return math.min(avail, S.opts.prose_width)
+end
+
+local function new_buf(S, gid, side)
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].modifiable = false
+  pcall(vim.api.nvim_buf_set_name, buf, ("review://%d/%s/%s"):format(S.tab, gid, side))
+  by_buf[buf] = { state = S, side = side, group = gid }
+  M.keymaps(S, buf)
+  vim.api.nvim_create_autocmd("BufWinEnter", {
+    buffer = buf,
+    callback = function()
+      M.on_enter(S, buf)
+    end,
+  })
+  return buf
+end
+
+local function set_lines(buf, lines)
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].modified = false
+end
+
+-- Highlights ----------------------------------------------------------------------
 
 local function syntax_for(S, file, side)
   local key = file .. "\0" .. side
@@ -266,8 +361,8 @@ local function mark(buf, row, col, opts)
 end
 
 local LINE_HL = {
-  group = "ReviewGroupLine",
-  file = "ReviewFileLine",
+  group = "ReviewGroupTitle",
+  file = "ReviewFileHeader",
   gap = "ReviewGap",
   more = "ReviewGap",
   del = "ReviewDelete",
@@ -287,45 +382,43 @@ local function paint_words(buf, row, ranges, hl)
   end
 end
 
-local function highlight(S)
-  for _, d in ipairs(diff_buffers(S)) do
-    vim.api.nvim_buf_clear_namespace(d.buf, ns_hl, 0, -1)
-  end
-  local rows = S.out.rows
+local function highlight(S, V)
+  local rows = V.out.rows
   if S.layout == "split" then
     for i, r in ipairs(rows) do
       if r.kind == "pair" then
-        for _, d in ipairs(diff_buffers(S)) do
-          local cell = d.side == "left" and r.l or r.r
+        for _, side in ipairs({ "left", "right" }) do
+          local buf = V.bufs[side]
+          local cell = side == "left" and r.l or r.r
           if cell.kind == "filler" then
-            mark(d.buf, i, 0, { virt_text = { { string.rep("╱", 300), "ReviewFiller" } }, virt_text_pos = "overlay" })
+            mark(buf, i, 0, { virt_text = { { string.rep("╱", 300), "ReviewFiller" } }, virt_text_pos = "overlay" })
           else
             local lh = cell.kind == "del" and "ReviewDelete" or cell.kind == "add" and "ReviewAdd" or nil
             if lh then
-              mark(d.buf, i, 0, { line_hl_group = lh, priority = 10 })
+              mark(buf, i, 0, { line_hl_group = lh, priority = 10 })
             end
-            paint_syntax(S, d.buf, i, locate(S, i, d.side))
+            paint_syntax(S, buf, i, locate(V, i, side))
           end
         end
         if r.l.kind == "del" and r.r.kind == "add" then
-          local w = paint.words(S.out.left[i], S.out.right[i])
-          paint_words(S.bufs.left, i, w.old, "ReviewDeleteText")
-          paint_words(S.bufs.right, i, w.new, "ReviewAddText")
+          local w = paint.words(V.out.left[i], V.out.right[i])
+          paint_words(V.bufs.left, i, w.old, "ReviewDeleteText")
+          paint_words(V.bufs.right, i, w.new, "ReviewAddText")
         end
       elseif LINE_HL[r.kind] then
-        mark(S.bufs.left, i, 0, { line_hl_group = LINE_HL[r.kind], priority = 10 })
-        mark(S.bufs.right, i, 0, { line_hl_group = LINE_HL[r.kind], priority = 10 })
+        mark(V.bufs.left, i, 0, { line_hl_group = LINE_HL[r.kind], priority = 10 })
+        mark(V.bufs.right, i, 0, { line_hl_group = LINE_HL[r.kind], priority = 10 })
       end
     end
     return
   end
-  local buf = S.bufs.main
+  local buf = V.bufs.main
   local first = {} -- hunk id -> { del = row of first removed line, add = ... }
   for i, r in ipairs(rows) do
     if LINE_HL[r.kind] then
       mark(buf, i, 0, { line_hl_group = LINE_HL[r.kind], priority = 10 })
     end
-    local loc = locate(S, i, "main")
+    local loc = locate(V, i, "main")
     if loc then
       paint_syntax(S, buf, i, loc)
     end
@@ -348,34 +441,33 @@ local function highlight(S)
   end
 end
 
---- Where prose wraps in a diff pane: the pane's text width, capped so a
---- wide terminal does not stretch a paragraph across it.
---- Cells the status column takes: "old new sign " in unified, "line sign "
---- in each split pane. getwininfo's textoff lags a fresh window, so compute.
-local function gutter(S, side)
-  local w = S.numw or 4
-  return side == "main" and w * 2 + 4 or w + 3
+-- Decorations ------------------------------------------------------------------------
+
+local function group_text(S, g)
+  if g.id == "all" then
+    if S.progress then
+      return "Grouping is running. This is the whole change in file order until it finishes."
+    end
+    return S.group_error and "Grouping failed. Press `R` to try again."
+      or "Grouping has not run. Press `R` to group the change."
+  end
+  local text = g.description or ""
+  if g.reason and g.reason ~= "" then
+    text = text .. "\n\n*" .. g.effort .. ":* " .. g.reason
+  end
+  return text
 end
 
-local function prose_width(S, d)
-  if not d.win or not vim.api.nvim_win_is_valid(d.win) then
-    return S.opts.prose_width
+--- Group description, file header bands, and thread boxes. Every pane gets
+--- the same number of virtual lines at a row, so split panes stay aligned.
+local function decorate(S, V)
+  local sides = sides_of(S)
+  for _, side in ipairs(sides) do
+    vim.api.nvim_buf_clear_namespace(V.bufs[side], ns_deco, 0, -1)
   end
-  local avail = vim.api.nvim_win_get_width(d.win) - gutter(S, d.side) - 1
-  return math.min(avail, S.opts.prose_width)
-end
-
---- Group descriptions and thread boxes, wrapped to the window width.
-function M.decorate(S)
-  local bufs = diff_buffers(S)
-  for _, d in ipairs(bufs) do
-    vim.api.nvim_buf_clear_namespace(d.buf, ns_deco, 0, -1)
+  local function put(side, row, opts)
+    pcall(vim.api.nvim_buf_set_extmark, V.bufs[side], ns_deco, row - 1, 0, opts)
   end
-  local function put(d, row, lines, above)
-    pcall(vim.api.nvim_buf_set_extmark, d.buf, ns_deco, row - 1, 0, { virt_lines = lines, virt_lines_above = above })
-  end
-  -- Every buffer gets the same number of virtual lines at a row, so split
-  -- panes stay aligned.
   local function blank(n)
     local l = {}
     for i = 1, n do
@@ -383,153 +475,278 @@ function M.decorate(S)
     end
     return l
   end
-  for n, g in ipairs(S.model.groups) do
-    local row = S.out.group_rows[g.id]
-    local text = g.description or ""
-    if g.reason and g.reason ~= "" then
-      text = text .. "\n" .. g.effort .. ": " .. g.reason
-    end
-    local tags = { ("%d/%d"):format(n, #S.model.groups), g.effort }
-    if g.role then
-      tags[#tags + 1] = g.role
-    end
-    for _, d in ipairs(bufs) do
-      local lines = {}
-      for _, l in ipairs(wrap(text, prose_width(S, d) - 2)) do
-        lines[#lines + 1] = { { "  " .. l, "ReviewDescription" } }
-      end
-      put(d, row, lines)
-      pcall(vim.api.nvim_buf_set_extmark, d.buf, ns_deco, row - 1, 0, {
-        virt_text = { { "  " .. table.concat(tags, " · "), EFFORT_HL[g.effort] or "ReviewDescription" } },
-      })
-    end
+  local idx, g = group_index(S, V.group)
+  local stats = group_stats(S, g)
+  local tags = { ("%d/%d"):format(idx, #S.model.groups), g.effort }
+  if g.role then
+    tags[#tags + 1] = g.role
   end
-  S.thread_rows = {}
-  for _, p in ipairs(S.placed) do
-    p.row = nil
-    if p.group and p.state ~= "orphaned" then
-      p.row = find_row(S, p.thread.file, p.thread.side, p.line_end, p.group)
-    end
-    if p.row then
-      local own = S.layout ~= "split" and bufs[1] or (p.thread.side == "old" and bufs[1] or bufs[2])
-      local box = thread_box(p, prose_width(S, own))
-      for _, d in ipairs(bufs) do
-        put(d, p.row, d == own and box or blank(#box))
-      end
-      S.thread_rows[p.row] = S.thread_rows[p.row] or {}
-      table.insert(S.thread_rows[p.row], p)
-    end
+  tags[#tags + 1] = ("%d files · %d hunks · +%d −%d"):format(#stats.order, stats.hunks, stats.added, stats.removed)
+  for _, side in ipairs(sides) do
+    local lines = prose(group_text(S, g), prose_width(S, side), { "  ", "ReviewProse" })
+    table.insert(lines, 1, { { "  " .. table.concat(tags, " · "), EFFORT_HL[g.effort] or "ReviewMeta" } })
+    lines[#lines + 1] = { { "", "Normal" } }
+    put(side, V.out.group_rows[g.id], { virt_lines = lines })
   end
-end
 
-local function set_lines(buf, lines)
-  vim.bo[buf].modifiable = true
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].modifiable = false
-  vim.bo[buf].modified = false
-end
-
-local function apply_folds(S)
-  for _, d in ipairs(diff_buffers(S)) do
-    if d.win and vim.api.nvim_win_is_valid(d.win) then
-      vim.api.nvim_win_call(d.win, function()
-        vim.cmd("silent! normal! zE")
-        for _, f in ipairs(S.out.folds) do
-          vim.cmd(("silent! %d,%dfold"):format(f[1], f[2]))
+  for i, r in ipairs(V.out.rows) do
+    if r.kind == "file" then
+      local f = S.model.files[r.file]
+      local st = stats.files[r.file] or { added = 0, removed = 0 }
+      local what = DISPOSITION[f.disposition] or ""
+      if f.old_path then
+        what = "renamed from " .. f.old_path
+      end
+      for _, side in ipairs(sides) do
+        local win = S.wins[side]
+        local width = win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_width(win) or 120
+        -- A rule above every file but one directly under the group header.
+        if i > 1 and V.out.rows[i - 1].kind ~= "group" then
+          put(side, i, { virt_lines = { { { "", "Normal" } }, { { string.rep("─", width), "ReviewFileRule" } } }, virt_lines_above = true })
         end
-      end)
+        put(side, i, {
+          virt_text = {
+            { ("  +%d"):format(st.added), "ReviewAddSign" },
+            { (" −%d"):format(st.removed), "ReviewDeleteSign" },
+            { "  " .. what, "ReviewMeta" },
+          },
+        })
+      end
+    end
+  end
+
+  V.thread_rows = {}
+  for _, p in ipairs(S.placed) do
+    if p.group == V.group and p.state ~= "orphaned" then
+      local row = find_row(V, p.thread.file, p.thread.side, p.line_end)
+      if row then
+        local own = S.layout ~= "split" and "main" or (p.thread.side == "old" and "left" or "right")
+        local box = thread_box(p, prose_width(S, own))
+        for _, side in ipairs(sides) do
+          put(side, row, { virt_lines = side == own and box or blank(#box) })
+        end
+        V.thread_rows[row] = V.thread_rows[row] or {}
+        table.insert(V.thread_rows[row], { placed = p, row = row })
+      end
+    end
+  end
+end
+
+-- Folds ---------------------------------------------------------------------------
+
+local function apply_folds(V, win)
+  vim.api.nvim_win_call(win, function()
+    vim.cmd("silent! normal! zE")
+    for _, f in ipairs(V.out.folds) do
+      vim.cmd(("silent! %d,%dfold"):format(f[1], f[2]))
+    end
+  end)
+end
+
+-- Rendering --------------------------------------------------------------------------
+
+local function render_group(S, g)
+  local V = S.views[g.id] or { group = g.id, bufs = {} }
+  S.views[g.id] = V
+  for _, side in ipairs(sides_of(S)) do
+    V.bufs[side] = V.bufs[side] or new_buf(S, g.id, side)
+  end
+  V.out = compose.compose(S.model, {
+    layout = S.layout,
+    context = S.opts.context,
+    groups = { g },
+    sides = function(path)
+      return S.sides[path]
+    end,
+    anchors = S.anchors,
+  })
+  index_rows(V)
+  for _, side in ipairs(sides_of(S)) do
+    local buf = V.bufs[side]
+    set_lines(buf, side == "main" and V.out.text or V.out[side])
+    vim.api.nvim_buf_clear_namespace(buf, ns_hl, 0, -1)
+    V.dirty = V.dirty or {}
+    V.dirty[buf] = true
+  end
+  highlight(S, V)
+  decorate(S, V)
+end
+
+--- Drop views of groups that no longer exist. Their buffers must not be on
+--- screen when deleted, so call this after the current group is shown.
+local function prune_views(S)
+  local live = {}
+  for _, g in ipairs(S.model.groups) do
+    live[g.id] = true
+  end
+  for gid, V in pairs(S.views) do
+    if not live[gid] then
+      for _, b in pairs(V.bufs) do
+        by_buf[b] = nil
+        if vim.api.nvim_buf_is_valid(b) then
+          pcall(vim.api.nvim_buf_delete, b, { force = true })
+        end
+      end
+      S.views[gid] = nil
     end
   end
 end
 
 local function cursor_location(S)
   local win = vim.api.nvim_get_current_win()
-  for _, d in ipairs(diff_buffers(S)) do
-    if d.win == win and S.out then
+  local V = S.views[S.current]
+  if not V or not V.out then
+    return nil
+  end
+  for _, p in ipairs(panes(S)) do
+    if p.win == win then
       local row = vim.api.nvim_win_get_cursor(win)[1]
-      local loc = locate(S, row, d.side)
-      local r = S.out.rows[row]
-      return { loc = loc, group = r and r.group, side = d.side }
+      return { loc = locate(V, row, p.side), row = row }
     end
   end
 end
 
-local function restore_cursor(S, at)
-  if not at then
+--- Show a group in the diff panes, optionally at a row.
+function M.show(S, gid, row)
+  local V = S.views[gid]
+  if not V then
     return
   end
-  local row
-  if at.loc then
-    row = find_row(S, at.loc.file, at.loc.side, at.loc.line, at.group)
-  end
-  row = row or (at.group and S.out.group_rows[at.group])
-  if not row then
-    return
-  end
-  for _, d in ipairs(diff_buffers(S)) do
-    if d.win and vim.api.nvim_win_is_valid(d.win) then
-      pcall(vim.api.nvim_win_set_cursor, d.win, { row, 0 })
+  S.current = gid
+  S.showing = true
+  for _, p in ipairs(panes(S)) do
+    if p.win and vim.api.nvim_win_is_valid(p.win) then
+      local buf = V.bufs[p.side]
+      if vim.api.nvim_win_get_buf(p.win) ~= buf then
+        vim.api.nvim_win_set_buf(p.win, buf)
+      end
+      if V.dirty and V.dirty[buf] then
+        apply_folds(V, p.win)
+        V.dirty[buf] = nil
+      end
+      if row then
+        pcall(vim.api.nvim_win_set_cursor, p.win, { row, 0 })
+        vim.api.nvim_win_call(p.win, function()
+          vim.cmd("normal! zv")
+        end)
+      end
     end
   end
+  S.showing = false
+  if S.layout == "split" then
+    pcall(vim.cmd, "syncbind")
+  end
+  M.winbar(S)
+  M.sidebar(S)
+end
+
+--- A group buffer arrived in a window some other way: a quickfix jump, or
+--- :b. Make it the current group, in the right panes.
+function M.on_enter(S, buf)
+  if S.showing then
+    return
+  end
+  local owner = by_buf[buf]
+  if not owner or M.states[S.tab] ~= S then
+    return
+  end
+  local win = vim.api.nvim_get_current_win()
+  local row = vim.api.nvim_win_get_cursor(win)[1]
+  vim.schedule(function()
+    if win == S.wins.sidebar and vim.api.nvim_win_is_valid(win) then
+      vim.api.nvim_win_set_buf(win, S.bufs.sidebar)
+    end
+    M.show(S, owner.group, row)
+    local target = S.wins[owner.side]
+    if target and vim.api.nvim_win_is_valid(target) then
+      vim.api.nvim_set_current_win(target)
+    end
+  end)
 end
 
 function M.render(S)
   local at = cursor_location(S)
   place_threads(S)
-  S.out = compose.compose(S.model, {
-    layout = S.layout,
-    context = S.opts.context,
-    sides = function(path)
-      return S.sides[path]
-    end,
-    anchors = S.anchors,
-  })
-  index_rows(S)
-  if S.layout == "split" then
-    set_lines(S.bufs.left, S.out.left)
-    set_lines(S.bufs.right, S.out.right)
-  else
-    set_lines(S.bufs.main, S.out.text)
+  for _, g in ipairs(S.model.groups) do
+    render_group(S, g)
   end
-  highlight(S)
-  M.decorate(S)
-  apply_folds(S)
-  restore_cursor(S, at)
-  M.sidebar(S)
+  if not group_index(S, S.current or "") then
+    S.current = S.model.groups[1].id
+    at = nil
+  end
+  local row
+  if at and at.loc then
+    row = find_row(S.views[S.current], at.loc.file, at.loc.side, at.loc.line)
+  end
+  M.show(S, S.current, row or (at and at.row) or 1)
+  prune_views(S)
 end
 
---- Redraw threads only: an agent or another editor changed .code-review.
+--- Redraw after .code-review changed. A thread can need a context window it
+--- did not have, so this recomposes.
 function M.refresh_threads(S)
-  if not S.out then
+  if not S.model or not S.views[S.current] then
     return
   end
-  -- A thread can need a context window it did not have, so recompose.
   M.render(S)
   if S.qf_open then
     M.quickfix(S, false)
   end
 end
 
--- Status column and folds --------------------------------------------------------
+-- Winbar, status column and folds ---------------------------------------------------
+
+local function bar_escape(s)
+  return (s:gsub("%%", "%%%%"))
+end
+
+--- Group title, and the file the cursor is in, on every diff pane.
+function M.winbar(S)
+  local V = S.views[S.current]
+  if not V or not V.out then
+    return
+  end
+  local idx, g = group_index(S, S.current)
+  for _, p in ipairs(panes(S)) do
+    if p.win and vim.api.nvim_win_is_valid(p.win) then
+      local row = vim.api.nvim_win_get_cursor(p.win)[1]
+      local file
+      for r = math.min(row, #V.out.rows), 1, -1 do
+        local meta = V.out.rows[r]
+        if meta.file then
+          file = meta.file
+          break
+        end
+      end
+      local bar = ("%%#ReviewGroupTitle# %d/%d %s%%*"):format(idx, #S.model.groups, bar_escape(g.label))
+      if file then
+        bar = bar .. "  %#ReviewFilePath#" .. bar_escape(file) .. "%*"
+      end
+      vim.wo[p.win].winbar = bar
+    end
+  end
+end
 
 function M.statuscol()
   local win = vim.g.statusline_winid
-  local entry = by_buf[vim.api.nvim_win_get_buf(win)]
-  if not entry or not entry.state.out then
+  local owner = by_buf[vim.api.nvim_win_get_buf(win)]
+  if not owner then
     return ""
   end
-  local S, side = entry.state, entry.side
-  local w = S.numw or 4
+  local S, side = owner.state, owner.side
+  local V = S.views[owner.group]
   local blank = string.rep(" ", gutter(S, side))
-  if vim.v.virtnum ~= 0 then
+  if not V or not V.out or vim.v.virtnum ~= 0 then
     return blank
   end
+  local w = S.numw or 4
   local lnum = vim.v.lnum
-  local r = S.out.rows[lnum]
+  local r = V.out.rows[lnum]
   if not r then
     return blank
   end
-  local thread = S.thread_rows and S.thread_rows[lnum] and "%#ReviewActionRequired#●%*" or nil
+  local here = V.thread_rows and V.thread_rows[lnum]
+  local thread = here and "%#ReviewActionRequired#●%*" or nil
   local function num(n)
     return n and ("%" .. w .. "d"):format(n) or string.rep(" ", w)
   end
@@ -549,22 +766,16 @@ function M.statuscol()
     return blank
   end
   local sign = ({ del = "-", add = "+", foreign = "~" })[cell.kind] or " "
-  local own = thread and ((side == "left") == (S.thread_rows[lnum][1].thread.side == "old"))
+  local own = thread and ((side == "left") == (here[1].placed.thread.side == "old"))
   return "%#ReviewLineNr#" .. num(cell.line) .. "%* " .. (own and thread or sign) .. " "
 end
 
 function M.foldtext()
-  local entry = by_buf[vim.api.nvim_get_current_buf()]
   local line = vim.fn.getline(vim.v.foldstart)
-  local n = vim.v.foldend - vim.v.foldstart
-  if entry then
-    return ("▸ %s  (%d lines, za to open)"):format(line, n)
-  end
-  return line
+  return ("▸ %s  (%d lines, za to open)"):format(line, vim.v.foldend - vim.v.foldstart)
 end
 
-local function setup_diff_win(win, buf)
-  vim.api.nvim_win_set_buf(win, buf)
+local function setup_diff_win(win)
   local wo = vim.wo[win]
   wo.number = false
   wo.relativenumber = false
@@ -581,7 +792,44 @@ local function setup_diff_win(win, buf)
   wo.statuscolumn = "%!v:lua.require'review.view'.statuscol()"
 end
 
--- Sidebar ------------------------------------------------------------------------
+-- Sidebar ------------------------------------------------------------------------------
+
+--- A group's files as a tree, with single-child directories joined:
+--- { {depth, name, path|nil}, ... } in file order.
+local function file_tree(paths)
+  local root = { children = {}, order = {} }
+  for _, path in ipairs(paths) do
+    local node = root
+    local parts = vim.split(path, "/", { plain = true })
+    for i, part in ipairs(parts) do
+      if not node.children[part] then
+        node.children[part] = { name = part, children = {}, order = {}, path = i == #parts and path or nil }
+        table.insert(node.order, part)
+      end
+      node = node.children[part]
+    end
+  end
+  local out = {}
+  local function walk(node, depth)
+    for _, key in ipairs(node.order) do
+      local child = node.children[key]
+      local name = child.name
+      while not child.path and #child.order == 1 and not child.children[child.order[1]].path do
+        child = child.children[child.order[1]]
+        name = name .. "/" .. child.name
+      end
+      if child.path then
+        out[#out + 1] = { depth = depth, name = name, path = child.path }
+      else
+        out[#out + 1] = { depth = depth, name = name .. "/" }
+        walk(child, depth + 1)
+      end
+    end
+  end
+  walk(root, 0)
+  return out
+end
+M._file_tree = file_tree
 
 function M.sidebar(S)
   local buf = S.bufs.sidebar
@@ -589,15 +837,15 @@ function M.sidebar(S)
     return
   end
   local lines, marks, rows = {}, {}, {}
-  local function add(text, hl)
+  local function add(text, hl, target)
     lines[#lines + 1] = text
     if hl then
       marks[#marks + 1] = { #lines, hl }
     end
+    rows[#lines] = target
   end
   add(S.title, "Title")
-  local alg = S.model and S.model.diff_algorithm or "myers"
-  add(("diff: %s · %s"):format(alg, S.status or ""), "ReviewDescription")
+  add(("diff: %s · %s"):format(S.model and S.model.diff_algorithm or "myers", S.status or ""), "ReviewMeta")
   local open, outside, orphaned = 0, 0, 0
   for _, p in ipairs(S.placed or {}) do
     if p.thread.status ~= "resolved" then
@@ -609,12 +857,16 @@ function M.sidebar(S)
       end
     end
   end
-  add(("threads: %d open%s%s"):format(
-    open,
-    orphaned > 0 and (", %d orphaned"):format(orphaned) or "",
-    outside > 0 and (", %d outside the diff"):format(outside) or ""
-  ), open > 0 and "ReviewActionRequired" or "ReviewDescription")
+  add(
+    ("threads: %d open%s%s"):format(
+      open,
+      orphaned > 0 and (", %d orphaned"):format(orphaned) or "",
+      outside > 0 and (", %d outside the diff"):format(outside) or ""
+    ),
+    open > 0 and "ReviewActionRequired" or "ReviewMeta"
+  )
   add("")
+  local current_row
   if S.model then
     local counts = {}
     for _, p in ipairs(S.placed or {}) do
@@ -623,30 +875,30 @@ function M.sidebar(S)
       end
     end
     for n, g in ipairs(S.model.groups) do
-      local files = {}
-      for _, id in ipairs(g.hunks) do
-        files[S.model.hunks[id].file] = true
+      local st = group_stats(S, g)
+      local is_current = g.id == S.current
+      local target = { group = g.id }
+      add(("%s %d. %s"):format(is_current and "▾" or "▸", n, g.label), EFFORT_HL[g.effort] or "Title", target)
+      if is_current then
+        current_row = #lines
+        marks[#marks + 1] = { #lines, "ReviewCurrent" }
       end
-      for _, id in ipairs(g.folded) do
-        files[S.model.hunks[id].file] = true
-      end
-      rows[#lines + 1] = g.id
-      add(("%d. %s"):format(n, g.label), EFFORT_HL[g.effort] or "Title")
-      rows[#lines + 1] = g.id
-      local tags = { g.effort }
-      if g.role then
-        tags[#tags + 1] = g.role
-      end
-      tags[#tags + 1] = ("%d files · %d hunks"):format(vim.tbl_count(files), #g.hunks + #g.folded)
+      local tags = { g.effort, ("%d files"):format(#st.order), ("%d hunks"):format(st.hunks), ("+%d −%d"):format(st.added, st.removed) }
       if counts[g.id] then
         tags[#tags + 1] = ("%d threads"):format(counts[g.id])
       end
-      add("   " .. table.concat(tags, " · "), "ReviewDescription")
-      if g.description and g.description ~= "" then
-        rows[#lines + 1] = g.id
-        add("   " .. g.description)
+      add("    " .. table.concat(tags, " · "), "ReviewMeta", target)
+      if is_current then
+        for _, node in ipairs(file_tree(st.order)) do
+          local indent = string.rep("  ", node.depth + 2)
+          if node.path then
+            local fs = st.files[node.path]
+            add(("%s%s  +%d −%d"):format(indent, node.name, fs.added, fs.removed), nil, { group = g.id, file = node.path })
+          else
+            add(indent .. node.name, "ReviewDir", target)
+          end
+        end
       end
-      add("")
     end
   end
   vim.bo[buf].modifiable = true
@@ -657,27 +909,97 @@ function M.sidebar(S)
     pcall(vim.api.nvim_buf_set_extmark, buf, ns_side, m[1] - 1, 0, { line_hl_group = m[2] })
   end
   S.sidebar_rows = rows
+  local win = S.wins.sidebar
+  if current_row and win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_get_current_win() ~= win then
+    pcall(vim.api.nvim_win_set_cursor, win, { current_row, 0 })
+  end
 end
 
--- Navigation ----------------------------------------------------------------------
+-- Progress ------------------------------------------------------------------------------
 
-local function current_diff(S)
+local SPIN = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+
+local function progress_draw(S)
+  local p = S.progress
+  if not p then
+    return
+  end
+  p.frame = p.frame + 1
+  local secs = math.floor((vim.uv.now() - p.started) / 1000)
+  local text = (" %s %s  %d:%02d "):format(SPIN[p.frame % #SPIN + 1], S.status, math.floor(secs / 60), secs % 60)
+  local anchor = S.wins.main or S.wins.right
+  if not anchor or not vim.api.nvim_win_is_valid(anchor) then
+    return
+  end
+  if not p.buf or not vim.api.nvim_buf_is_valid(p.buf) then
+    p.buf = vim.api.nvim_create_buf(false, true)
+  end
+  vim.api.nvim_buf_set_lines(p.buf, 0, -1, false, { text })
+  local cfg = {
+    relative = "win",
+    win = anchor,
+    anchor = "NE",
+    row = 0,
+    col = vim.api.nvim_win_get_width(anchor),
+    width = vim.fn.strdisplaywidth(text),
+    height = 1,
+    style = "minimal",
+    border = "rounded",
+    focusable = false,
+    zindex = 50,
+  }
+  if p.win and vim.api.nvim_win_is_valid(p.win) then
+    vim.api.nvim_win_set_config(p.win, cfg)
+  else
+    p.win = vim.api.nvim_open_win(p.buf, false, cfg)
+  end
+end
+
+local function progress_start(S)
+  if S.progress then
+    return
+  end
+  S.progress = { started = vim.uv.now(), frame = 0, timer = vim.uv.new_timer() }
+  S.progress.timer:start(0, 120, vim.schedule_wrap(function()
+    progress_draw(S)
+  end))
+end
+
+local function progress_stop(S)
+  local p = S.progress
+  if not p then
+    return
+  end
+  S.progress = nil
+  p.timer:stop()
+  p.timer:close()
+  if p.win and vim.api.nvim_win_is_valid(p.win) then
+    vim.api.nvim_win_close(p.win, true)
+  end
+  if p.buf and vim.api.nvim_buf_is_valid(p.buf) then
+    vim.api.nvim_buf_delete(p.buf, { force = true })
+  end
+end
+
+-- Navigation -----------------------------------------------------------------------------
+
+local function diff_pane(S)
   local win = vim.api.nvim_get_current_win()
-  for _, d in ipairs(diff_buffers(S)) do
-    if d.win == win then
-      return d
+  for _, p in ipairs(panes(S)) do
+    if p.win == win then
+      return p
     end
   end
-  return diff_buffers(S)[1]
+  return panes(S)[1]
 end
 
 local function goto_row(S, row)
-  local d = current_diff(S)
-  if not d.win or not vim.api.nvim_win_is_valid(d.win) then
+  local p = diff_pane(S)
+  if not p.win or not vim.api.nvim_win_is_valid(p.win) then
     return
   end
-  vim.api.nvim_set_current_win(d.win)
-  vim.api.nvim_win_set_cursor(d.win, { row, 0 })
+  vim.api.nvim_set_current_win(p.win)
+  vim.api.nvim_win_set_cursor(p.win, { row, 0 })
   vim.cmd("normal! zv")
 end
 
@@ -687,26 +1009,37 @@ local function jump(S, rows, dir)
   if dir > 0 then
     for _, r in ipairs(rows) do
       if r > cur then
-        return goto_row(S, r)
+        goto_row(S, r)
+        return true
       end
     end
   else
     for i = #rows, 1, -1 do
       if rows[i] < cur then
-        return goto_row(S, rows[i])
+        goto_row(S, rows[i])
+        return true
       end
+    end
+  end
+  return false
+end
+
+function M.next_group(S, dir)
+  local idx = group_index(S, S.current)
+  local g = S.model.groups[idx + dir]
+  if g then
+    local p = diff_pane(S)
+    M.show(S, g.id, 1)
+    if p.win and vim.api.nvim_win_is_valid(p.win) then
+      vim.api.nvim_set_current_win(p.win)
     end
   end
 end
 
-function M.next_group(S, dir)
-  jump(S, vim.tbl_values(S.out.group_rows), dir)
-  vim.cmd("normal! zt")
-end
-
 function M.next_hunk(S, dir)
+  local V = S.views[S.current]
   local starts, prev = {}, nil
-  for i, r in ipairs(S.out.rows) do
+  for i, r in ipairs(V.out.rows) do
     if r.hunk and r.hunk ~= prev then
       starts[#starts + 1] = i
     end
@@ -715,32 +1048,62 @@ function M.next_hunk(S, dir)
   jump(S, starts, dir)
 end
 
-function M.next_thread(S, dir)
-  jump(S, vim.tbl_keys(S.thread_rows or {}), dir)
+function M.next_file(S, dir)
+  jump(S, vim.tbl_values(S.views[S.current].file_rows), dir)
 end
 
---- Threads into the quickfix list: placed ones point into the review buffer,
---- orphaned and outside ones at the file itself.
+--- Next thread in this group, then in the groups after it.
+function M.next_thread(S, dir)
+  if jump(S, vim.tbl_keys(S.views[S.current].thread_rows or {}), dir) then
+    return
+  end
+  local idx = group_index(S, S.current)
+  local n = #S.model.groups
+  for step = 1, n - 1 do
+    local g = S.model.groups[(idx - 1 + dir * step) % n + 1]
+    local rows = vim.tbl_keys(S.views[g.id].thread_rows or {})
+    if #rows > 0 then
+      table.sort(rows)
+      local p = diff_pane(S)
+      M.show(S, g.id, dir > 0 and rows[1] or rows[#rows])
+      if p.win and vim.api.nvim_win_is_valid(p.win) then
+        vim.api.nvim_set_current_win(p.win)
+      end
+      return
+    end
+  end
+end
+
+--- Threads into the quickfix list, in reading order: placed ones point into
+--- their group's buffer, orphaned and outside ones at the file itself.
 function M.quickfix(S, open)
   local items = {}
-  local placed = vim.deepcopy(S.placed, true)
-  table.sort(placed, function(a, b)
-    return (a.row or math.huge) < (b.row or math.huge)
-  end)
-  for _, p in ipairs(placed) do
-    local t = p.thread
-    local first = t.comments[1] or { author = "?", text = "" }
-    local text = ("[%s%s] %s: %s"):format(
-      t.status,
-      (p.state == "orphaned" or p.state == "outside") and (", " .. p.state) or "",
-      first.author,
-      (first.text:gsub("\n.*", ""))
-    )
-    if p.row then
-      local d = S.layout == "split" and (t.side == "old" and S.bufs.left or S.bufs.right) or S.bufs.main
-      items[#items + 1] = { bufnr = d, lnum = p.row, text = t.file .. ":" .. p.line_start .. " " .. text }
-    else
-      items[#items + 1] = { filename = S.root .. "/" .. t.file, lnum = p.line_start, text = text }
+  for _, g in ipairs(S.model.groups) do
+    local V = S.views[g.id]
+    local rows = vim.tbl_keys(V.thread_rows or {})
+    table.sort(rows)
+    for _, row in ipairs(rows) do
+      for _, entry in ipairs(V.thread_rows[row]) do
+        local t = entry.placed.thread
+        local first = t.comments[1] or { author = "?", text = "" }
+        local side = S.layout ~= "split" and "main" or (t.side == "old" and "left" or "right")
+        items[#items + 1] = {
+          bufnr = V.bufs[side],
+          lnum = row,
+          text = ("%s:%d [%s] %s: %s"):format(t.file, entry.placed.line_start, t.status, first.author, (first.text:gsub("\n.*", ""))),
+        }
+      end
+    end
+  end
+  for _, p in ipairs(S.placed) do
+    if p.state == "orphaned" or p.state == "outside" then
+      local t = p.thread
+      local first = t.comments[1] or { author = "?", text = "" }
+      items[#items + 1] = {
+        filename = S.root .. "/" .. t.file,
+        lnum = p.line_start,
+        text = ("[%s, %s] %s: %s"):format(t.status, p.state, first.author, (first.text:gsub("\n.*", ""))),
+      }
     end
   end
   vim.fn.setqflist({}, " ", { title = "review threads", items = items })
@@ -750,7 +1113,7 @@ function M.quickfix(S, open)
   end
 end
 
--- Comments ------------------------------------------------------------------------
+-- Comments ------------------------------------------------------------------------------
 
 --- A scratch Markdown buffer; :w hands its text to `on_save`.
 local function compose_window(title, on_save)
@@ -762,7 +1125,7 @@ local function compose_window(title, on_save)
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].filetype = "markdown"
   vim.api.nvim_buf_set_name(buf, ("review://comment/%d"):format(buf))
-  vim.wo.winbar = title .. "  (:w saves, :q cancels)"
+  vim.wo.winbar = bar_escape(title) .. "  (:w saves, :q cancels)"
   vim.api.nvim_create_autocmd("BufWriteCmd", {
     buffer = buf,
     callback = function()
@@ -793,8 +1156,9 @@ local function compose_window(title, on_save)
 end
 
 function M.comment(S, first_row, last_row)
-  local d = current_diff(S)
-  local a, b = locate(S, first_row, d.side), locate(S, last_row, d.side)
+  local V = S.views[S.current]
+  local p = diff_pane(S)
+  local a, b = locate(V, first_row, p.side), locate(V, last_row, p.side)
   if not a or not b or a.file ~= b.file or a.side ~= b.side then
     vim.notify("review.nvim: select code lines of one file and one side", vim.log.levels.WARN)
     return
@@ -824,13 +1188,11 @@ function M.comment(S, first_row, last_row)
 end
 
 local function thread_at_cursor(S)
+  local V = S.views[S.current]
   local row = vim.api.nvim_win_get_cursor(0)[1]
-  local list = S.thread_rows and S.thread_rows[row]
-  if not list then
-    -- The box sits under its last line; also accept the row just below it.
-    list = S.thread_rows and S.thread_rows[row - 1]
-  end
-  return list and list[1]
+  -- The box sits under its last line; also accept the row just below it.
+  local list = V.thread_rows and (V.thread_rows[row] or V.thread_rows[row - 1])
+  return list and list[1].placed
 end
 
 function M.reply(S)
@@ -859,9 +1221,11 @@ function M.toggle_resolved(S)
 end
 
 function M.open_file(S)
-  local d = current_diff(S)
-  local loc = locate(S, vim.api.nvim_win_get_cursor(0)[1], d.side)
-  local r = S.out.rows[vim.api.nvim_win_get_cursor(0)[1]]
+  local V = S.views[S.current]
+  local p = diff_pane(S)
+  local row = vim.api.nvim_win_get_cursor(0)[1]
+  local loc = locate(V, row, p.side)
+  local r = V.out.rows[row]
   local file = (loc and loc.file) or (r and r.file)
   if not file then
     return
@@ -874,7 +1238,7 @@ function M.open_file(S)
   pcall(vim.api.nvim_win_set_cursor, 0, { math.max(line, 1), 0 })
 end
 
--- Watching .code-review ------------------------------------------------------------
+-- Watching .code-review --------------------------------------------------------------------
 
 function M.watch(S)
   if S.watcher then
@@ -897,57 +1261,56 @@ function M.watch(S)
   end)
 end
 
--- Layout -------------------------------------------------------------------------
-
-local function new_buf(S, side, name)
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].bufhidden = "hide"
-  vim.bo[buf].modifiable = false
-  pcall(vim.api.nvim_buf_set_name, buf, ("review://%d/%s"):format(S.tab, name))
-  by_buf[buf] = { state = S, side = side }
-  M.keymaps(S, buf)
-  return buf
-end
+-- Layout ---------------------------------------------------------------------------------
 
 function M.set_layout(S, layout)
-  local at = S.out and cursor_location(S)
-  S.layout = layout
+  local at = cursor_location(S)
   local anchor = S.wins.main or S.wins.right
+  -- Show a placeholder first, so no window holds a buffer of the old layout.
+  S.layout = layout
   if layout == "split" then
-    S.bufs.left = S.bufs.left or new_buf(S, "left", "old")
-    S.bufs.right = S.bufs.right or new_buf(S, "right", "new")
-    S.wins.right = anchor
-    S.wins.main = nil
+    S.wins.right, S.wins.main = anchor, nil
     vim.api.nvim_set_current_win(anchor)
     vim.cmd("leftabove vsplit")
     S.wins.left = vim.api.nvim_get_current_win()
-    setup_diff_win(S.wins.left, S.bufs.left)
-    setup_diff_win(S.wins.right, S.bufs.right)
     for _, w in ipairs({ S.wins.left, S.wins.right }) do
+      setup_diff_win(w)
       vim.wo[w].scrollbind = true
       vim.wo[w].cursorbind = true
     end
   else
-    S.bufs.main = S.bufs.main or new_buf(S, "main", "diff")
     if S.wins.left and vim.api.nvim_win_is_valid(S.wins.left) then
       vim.api.nvim_win_close(S.wins.left, true)
     end
-    S.wins.left = nil
-    S.wins.main = anchor
-    S.wins.right = nil
-    setup_diff_win(anchor, S.bufs.main)
+    S.wins.left, S.wins.right, S.wins.main = nil, nil, anchor
+    setup_diff_win(anchor)
     vim.wo[anchor].scrollbind = false
     vim.wo[anchor].cursorbind = false
   end
-  vim.api.nvim_win_set_width(S.wins.sidebar, S.opts.sidebar_width)
   vim.cmd("wincmd =")
   vim.api.nvim_win_set_width(S.wins.sidebar, S.opts.sidebar_width)
   if S.model then
-    S.out = S.out or { rows = {} }
-    local keep = at
+    -- Buffers of the other layout are dropped; render makes this layout's.
+    for _, V in pairs(S.views) do
+      for side, b in pairs(V.bufs) do
+        if not vim.tbl_contains(sides_of(S), side) then
+          by_buf[b] = nil
+          V.bufs[side] = nil
+          vim.schedule(function()
+            if vim.api.nvim_buf_is_valid(b) then
+              pcall(vim.api.nvim_buf_delete, b, { force = true })
+            end
+          end)
+        end
+      end
+    end
     M.render(S)
-    restore_cursor(S, keep)
-    vim.cmd("syncbind")
+    if at and at.loc then
+      local row = find_row(S.views[S.current], at.loc.file, at.loc.side, at.loc.line)
+      if row then
+        M.show(S, S.current, row)
+      end
+    end
   end
 end
 
@@ -955,7 +1318,7 @@ function M.toggle_layout(S)
   M.set_layout(S, S.layout == "split" and "unified" or "split")
 end
 
--- Keys ---------------------------------------------------------------------------
+-- Keys -----------------------------------------------------------------------------------
 
 function M.keymaps(S, buf)
   local function map(mode, lhs, fn, desc)
@@ -976,6 +1339,12 @@ function M.keymaps(S, buf)
   map("n", "[g", function()
     M.next_group(S, -1)
   end, "previous group")
+  map("n", "]f", function()
+    M.next_file(S, 1)
+  end, "next file")
+  map("n", "[f", function()
+    M.next_file(S, -1)
+  end, "previous file")
   map("n", "]c", function()
     M.next_hunk(S, 1)
   end, "next hunk")
@@ -1019,32 +1388,65 @@ function M.keymaps(S, buf)
     table.sort(keys)
     vim.notify(table.concat(keys, "\n"), vim.log.levels.INFO)
   end, "help")
+  vim.api.nvim_create_autocmd("CursorMoved", {
+    buffer = buf,
+    callback = function()
+      if by_buf[buf] and by_buf[buf].side ~= "sidebar" then
+        M.winbar(S)
+      end
+    end,
+  })
+end
+
+--- <CR> in the sidebar: show that group, or that file in its group.
+function M.select(S)
+  local target = S.sidebar_rows and S.sidebar_rows[vim.api.nvim_win_get_cursor(0)[1]]
+  if not target or not S.views[target.group] then
+    return
+  end
+  local V = S.views[target.group]
+  local row = target.file and V.file_rows[target.file] or 1
+  M.show(S, target.group, row)
+  local p = panes(S)[#panes(S)]
+  if target.file and p.win and vim.api.nvim_win_is_valid(p.win) then
+    vim.api.nvim_set_current_win(p.win)
+    vim.cmd("normal! zt")
+  end
 end
 
 local function sidebar_keymaps(S, buf)
   M.keymaps(S, buf)
   vim.keymap.set("n", "<CR>", function()
-    local gid = S.sidebar_rows and S.sidebar_rows[vim.api.nvim_win_get_cursor(0)[1]]
-    if gid and S.out then
-      local win = S.wins.main or S.wins.right
-      vim.api.nvim_set_current_win(win)
-      goto_row(S, S.out.group_rows[gid])
-      vim.cmd("normal! zt")
-    end
-  end, { buffer = buf, desc = "review: open group" })
+    M.select(S)
+  end, { buffer = buf, desc = "review: show group or file" })
 end
 
--- Lifecycle ------------------------------------------------------------------------
+-- Lifecycle ----------------------------------------------------------------------------------
 
 function M.group(S, fresh)
   S.status = "grouping…"
+  S.group_error = nil
+  progress_start(S)
   M.sidebar(S)
   S.rpc:request("group", { fresh = fresh or false }, function(err)
     if err then
-      S.status = "grouping failed: " .. err
+      progress_stop(S)
+      S.status = "grouping failed"
+      S.group_error = err
       M.sidebar(S)
     end
   end)
+end
+
+function M._apply_grouped(S, doc)
+  if model_mod.apply_groups(S.model, doc) then
+    S.status = ("%d groups"):format(#S.model.groups)
+    S.current = nil
+    M.render(S)
+  else
+    S.status = "grouping was for other hunks; press R"
+    M.sidebar(S)
+  end
 end
 
 local function on_event(S, name, p)
@@ -1053,28 +1455,32 @@ local function on_event(S, name, p)
   end
   if name == "progress" then
     if p.stage == "grouping" then
-      S.status = p.cached and "grouping (cached)…" or ("grouping with %s…"):format(S.opts.backend)
+      local who = S.opts.backend .. (S.opts.model and (" · " .. S.opts.model) or "")
+      S.status = p.cached and "loading the cached grouping" or ("grouping with " .. who)
+    elseif p.stage == "retrying" then
+      S.status = "the answer was not valid JSON; asking again"
     elseif p.stage ~= "done" then
-      S.status = p.stage .. "…"
+      S.status = p.stage
     end
     M.sidebar(S)
   elseif name == "grouped" then
-    if model_mod.apply_groups(S.model, p.document) then
-      S.status = ("%d groups"):format(#S.model.groups)
-      M.render(S)
-    else
-      S.status = "grouping was for other hunks; press R"
-      M.sidebar(S)
-    end
+    progress_stop(S)
+    M._apply_grouped(S, p.document)
   elseif name == "group_failed" then
+    progress_stop(S)
     S.status = "grouping failed (R retries)"
-    M.sidebar(S)
+    S.group_error = p.error
+    if S.views.all then
+      render_group(S, S.model.groups[1])
+      M.show(S, S.current)
+    end
     vim.notify("review.nvim: grouping failed:\n" .. p.error, vim.log.levels.ERROR)
   end
 end
 
 function M.close(S)
   M.states[S.tab] = nil
+  progress_stop(S)
   if S.watcher then
     S.watcher:stop()
     S.watch_timer:stop()
@@ -1082,17 +1488,21 @@ function M.close(S)
   if S.rpc then
     S.rpc:stop()
   end
-  for _, b in pairs(S.bufs) do
-    by_buf[b] = nil
-    if vim.api.nvim_buf_is_valid(b) then
-      pcall(vim.api.nvim_buf_delete, b, { force = true })
-    end
+  local bufs = { S.bufs.sidebar }
+  for _, V in pairs(S.views) do
+    vim.list_extend(bufs, vim.tbl_values(V.bufs))
   end
   if vim.api.nvim_tabpage_is_valid(S.tab) then
     if #vim.api.nvim_list_tabpages() == 1 then
       vim.cmd("tabnew")
     end
     pcall(vim.cmd, "tabclose " .. vim.api.nvim_tabpage_get_number(S.tab))
+  end
+  for _, b in ipairs(bufs) do
+    by_buf[b] = nil
+    if b and vim.api.nvim_buf_is_valid(b) then
+      pcall(vim.api.nvim_buf_delete, b, { force = true })
+    end
   end
 end
 
@@ -1115,6 +1525,7 @@ function M.open(params, title, opts)
     sides = {},
     syntax = {},
     placed = {},
+    views = {},
     bufs = {},
     wins = {},
   }
@@ -1122,6 +1533,7 @@ function M.open(params, title, opts)
   -- Sidebar on the left, diff to its right.
   S.wins.main = vim.api.nvim_get_current_win()
   local scratch = vim.api.nvim_get_current_buf()
+  setup_diff_win(S.wins.main)
   vim.cmd("topleft vsplit")
   S.wins.sidebar = vim.api.nvim_get_current_win()
   S.bufs.sidebar = vim.api.nvim_create_buf(false, true)
@@ -1131,20 +1543,15 @@ function M.open(params, title, opts)
   by_buf[S.bufs.sidebar] = { state = S, side = "sidebar" }
   sidebar_keymaps(S, S.bufs.sidebar)
   local wo = vim.wo[S.wins.sidebar]
-  wo.wrap = true
-  wo.linebreak = true
-  wo.breakindent = true
-  wo.breakindentopt = "shift:3"
-  -- "NONE" empties the window-local value, so a global showbreak stays out.
-  wo.showbreak = "NONE"
+  wo.wrap = false
   wo.number = false
   wo.relativenumber = false
   wo.signcolumn = "no"
   wo.winfixwidth = true
   wo.cursorline = true
-  M.set_layout(S, opts.layout)
-  if vim.api.nvim_buf_is_valid(scratch) and scratch ~= S.bufs.main then
-    pcall(vim.api.nvim_buf_delete, scratch, { force = true })
+  vim.api.nvim_win_set_width(S.wins.sidebar, opts.sidebar_width)
+  if opts.layout == "split" then
+    M.set_layout(S, "split")
   end
   M.sidebar(S)
 
@@ -1168,8 +1575,10 @@ function M.open(params, title, opts)
       if M.states[S.tab] ~= S then
         return true
       end
-      if S.out and vim.api.nvim_get_current_tabpage() == S.tab then
-        M.decorate(S)
+      if S.model and vim.api.nvim_get_current_tabpage() == S.tab then
+        for _, V in pairs(S.views) do
+          decorate(S, V)
+        end
       end
     end,
   })
@@ -1200,7 +1609,11 @@ function M.open(params, title, opts)
       end
       S.numw = math.max(3, #tostring(maxn))
       S.status = "ungrouped"
+      progress_start(S)
       M.render(S)
+      if vim.api.nvim_buf_is_valid(scratch) then
+        pcall(vim.api.nvim_buf_delete, scratch, { force = true })
+      end
       M.watch(S)
       M.group(S, false)
     end)
