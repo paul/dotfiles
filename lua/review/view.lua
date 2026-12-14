@@ -1151,6 +1151,7 @@ end
 local function compose_window(title, on_save)
   local origin = vim.api.nvim_get_current_win()
   vim.cmd("botright new")
+  local win = vim.api.nvim_get_current_win()
   local buf = vim.api.nvim_get_current_buf()
   vim.api.nvim_win_set_height(0, 10)
   vim.bo[buf].buftype = "acwrite"
@@ -1167,11 +1168,20 @@ local function compose_window(title, on_save)
         return
       end
       vim.bo[buf].modified = false
-      on_save(text)
-      vim.cmd("bwipe! " .. buf)
-      if vim.api.nvim_win_is_valid(origin) then
-        vim.api.nvim_set_current_win(origin)
-      end
+      -- After the write command returns: closing the window wipes the
+      -- buffer (bufhidden=wipe). :bwipe on the current buffer would leave
+      -- the window open on an empty buffer instead.
+      vim.schedule(function()
+        if vim.api.nvim_win_is_valid(win) then
+          vim.api.nvim_win_close(win, true)
+        end
+        -- Focus first: the redraw that saving causes keeps the cursor of
+        -- the current window.
+        if vim.api.nvim_win_is_valid(origin) then
+          vim.api.nvim_set_current_win(origin)
+        end
+        on_save(text)
+      end)
     end,
   })
   vim.api.nvim_create_autocmd("BufWipeout", {
@@ -1392,24 +1402,28 @@ function M.keymaps(S, buf)
   map("n", "gq", function()
     M.quickfix(S)
   end, "threads to quickfix")
-  map("n", "cc", function()
-    local r = vim.api.nvim_win_get_cursor(0)[1]
-    M.comment(S, r, r)
-  end, "comment on line")
-  map("x", "cc", function()
-    local a, b = vim.fn.line("v"), vim.fn.line(".")
-    vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
-    M.comment(S, math.min(a, b), math.max(a, b))
-  end, "comment on lines")
-  map("n", "cr", function()
-    M.reply(S)
-  end, "reply to thread")
-  map("n", "cx", function()
-    M.toggle_resolved(S)
-  end, "resolve or reopen thread")
-  map("n", "gf", function()
-    M.open_file(S)
-  end, "open file at line")
+  -- Keys that act on the line under the cursor exist only in diff buffers;
+  -- in the sidebar a cursor row is not a code line.
+  if by_buf[buf] and by_buf[buf].side ~= "sidebar" then
+    map("n", "cc", function()
+      local r = vim.api.nvim_win_get_cursor(0)[1]
+      M.comment(S, r, r)
+    end, "comment on line")
+    map("x", "cc", function()
+      local a, b = vim.fn.line("v"), vim.fn.line(".")
+      vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
+      M.comment(S, math.min(a, b), math.max(a, b))
+    end, "comment on lines")
+    map("n", "cr", function()
+      M.reply(S)
+    end, "reply to thread")
+    map("n", "cx", function()
+      M.toggle_resolved(S)
+    end, "resolve or reopen thread")
+    map("n", "gf", function()
+      M.open_file(S)
+    end, "open file at line")
+  end
   map("n", "g?", function()
     local keys = {}
     for _, m in ipairs(vim.api.nvim_buf_get_keymap(buf, "n")) do
@@ -1586,6 +1600,7 @@ function M.open(params, title, opts)
     M.set_layout(S, "split")
   end
   M.sidebar(S)
+  vim.api.nvim_set_current_win(S.wins.main or S.wins.right)
 
   local cmd = { opts.dfrn, "serve", "--repo", root, "--backend", opts.backend }
   if opts.model then

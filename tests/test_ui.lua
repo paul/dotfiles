@@ -94,6 +94,19 @@ settle(function()
   return S.views.all ~= nil
 end, "the first render")
 
+H.test("a new review has focus in the diff, and the sidebar has no comment keys", function()
+  H.eq(S.wins.main, vim.api.nvim_get_current_win())
+  local function has(buf, lhs)
+    for _, m in ipairs(vim.api.nvim_buf_get_keymap(buf, "n")) do
+      if m.lhs == lhs then
+        return true
+      end
+    end
+    return false
+  end
+  H.eq({ true, false }, { has(main(), "cc"), has(S.bufs.sidebar, "cc") })
+end)
+
 H.test("a progress float shows while grouping runs", function()
   -- Grouping fails at once here, so the float may already be gone; the
   -- status line still names the stage.
@@ -224,10 +237,17 @@ end)
 
 H.test("a comment on a removed line writes side: old with its context", function()
   vim.api.nvim_set_current_win(S.wins.main)
+  vim.api.nvim_win_set_cursor(S.wins.main, { 4, 0 })
   view.comment(S, 4, 4)
   vim.api.nvim_buf_set_lines(0, 0, -1, false, { "Why drop first alone?" })
   vim.cmd("stopinsert")
+  local wins = #vim.api.nvim_tabpage_list_wins(S.tab)
   vim.cmd("write")
+  settle(function()
+    return #vim.api.nvim_tabpage_list_wins(S.tab) == wins - 1
+  end, "the comment window to close")
+  H.eq(S.wins.main, vim.api.nvim_get_current_win(), "focus is back on the diff")
+  H.eq(4, vim.api.nvim_win_get_cursor(S.wins.main)[1], "the cursor stays on the commented line")
   local files = vim.fn.glob(repo .. "/.code-review/*.md", false, true)
   H.eq(2, #files)
   local mine
@@ -250,6 +270,9 @@ H.test("reply appends to the thread and resolve renames it", function()
   vim.api.nvim_buf_set_lines(0, 0, -1, false, { "Fixed with compact." })
   vim.cmd("stopinsert")
   vim.cmd("write")
+  settle(function()
+    return vim.api.nvim_get_current_win() == S.wins.main
+  end, "focus back on the diff")
   vim.api.nvim_win_set_cursor(S.wins.main, { 5, 0 })
   view.toggle_resolved(S)
   local path = repo .. "/.code-review/resolved_2026-12-11-090000-001.md"
