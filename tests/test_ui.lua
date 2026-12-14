@@ -122,14 +122,14 @@ H.test("after a failure the float is gone and the group says how to retry", func
     H.eq("", vim.api.nvim_win_get_config(w).relative, "no float left")
   end
   local text = table.concat(virt_texts(main(), 1), "\n")
-  H.eq(true, text:find("Grouping failed") ~= nil, text)
+  H.eq(true, text:find("^ Grouping failed") ~= nil, "description starts at the left edge: " .. text)
+  H.eq(true, text:find("focus", 1, true) == nil, "no effort tag line: " .. text)
   H.eq(true, text:find("`R`", 1, true) == nil, "markdown backticks are hidden: " .. text)
 end)
 
 H.test("the group buffer shows both files with context, in file order", function()
   H.eq({
-    "All changes",
-    "app/user.rb",
+    "",
     "class User",
     "  def name",
     "    first",
@@ -137,67 +137,74 @@ H.test("the group buffer shows both files with context, in file order", function
     "  end",
     "",
     "  def age",
-    "old.txt",
     "gone",
   }, lines(main()))
 end)
 
-H.test("a file header has a rule above it and its line counts", function()
-  local marks = vim.api.nvim_buf_get_extmarks(main(), -1, { 9, 0 }, { 9, -1 }, { details = true })
-  local rule, counts
-  for _, m in ipairs(marks) do
-    if m[4].virt_lines_above then
-      rule = m[4].virt_lines[2][1][1]
-    end
-    if m[4].virt_text then
-      counts = table.concat(vim.tbl_map(function(c)
-        return c[1]
-      end, m[4].virt_text))
-    end
-  end
-  H.eq(true, rule and #rule > 0 and rule:gsub("─", "") == "", "rule: " .. tostring(rule))
-  H.eq("  +0 −1  deleted", counts)
+H.test("a file header is a rule and a band at the left edge, between files", function()
+  local text = virt_texts(main(), 8)
+  H.eq("", text[1])
+  H.eq(true, #text[2] > 0 and text[2]:gsub("─", "") == "", "rule: " .. text[2])
+  H.eq(true, text[3]:find("^ old.txt  %+0 −1  deleted") ~= nil, text[3])
+  local first = virt_texts(main(), 1)
+  H.eq(true, first[#first]:find("^ app/user.rb  %+1 −1  modified") ~= nil, "first file under the description: " .. first[#first])
 end)
 
 H.test("the winbar names the group and the file under the cursor", function()
   vim.api.nvim_set_current_win(S.wins.main)
-  vim.api.nvim_win_set_cursor(S.wins.main, { 11, 0 })
+  vim.api.nvim_win_set_cursor(S.wins.main, { 9, 0 })
   view.winbar(S)
   local bar = vim.wo[S.wins.main].winbar
   H.eq(true, bar:find("All changes", 1, true) ~= nil and bar:find("old.txt", 1, true) ~= nil, bar)
 end)
 
-H.test("the sidebar lists the group with its stats and its file tree", function()
+H.test("the sidebar shows the current group's file tree with coloured stats", function()
   local side = lines(S.bufs.sidebar)
   local text = table.concat(side, "\n")
   H.eq(true, text:find("▾ 1. All changes", 1, true) ~= nil, text)
-  H.eq(true, text:find("focus · 2 files · 2 hunks · +1 −2", 1, true) ~= nil, text)
   H.eq(true, text:find("app/\n      user.rb  +1 −1", 1, true) ~= nil, text)
   H.eq(true, text:find("old.txt  +0 −1", 1, true) ~= nil, text)
-  H.eq(true, text:find("Grouping", 1, true) == nil, "no description in the sidebar")
+  for _, gone in ipairs({ "Grouping", "focus", "hunks", "diff:", "threads:" }) do
+    H.eq(true, text:find(gone, 1, true) == nil, "no " .. gone .. " in:\n" .. text)
+  end
+  local row
+  for i, l in ipairs(side) do
+    if l:find("user.rb", 1, true) then
+      row = i
+    end
+  end
+  local hls = {}
+  for _, m in ipairs(vim.api.nvim_buf_get_extmarks(S.bufs.sidebar, -1, { row - 1, 0 }, { row - 1, -1 }, { details = true })) do
+    if m[4].hl_group then
+      hls[#hls + 1] = side[row]:sub(m[3] + 1, m[4].end_col) .. "=" .. m[4].hl_group
+    end
+  end
+  table.sort(hls)
+  H.eq({ "+1=ReviewAddSign", "−1=ReviewDeleteSign" }, hls)
 end)
 
-H.test("the status column numbers both sides and marks the thread", function()
+H.test("the status column numbers both sides, with no +/- column", function()
   vim.api.nvim_set_current_win(S.wins.main)
   vim.g.statusline_winid = S.wins.main
   local col = function(lnum)
     vim.v.lnum = lnum
     return view.statuscol()
   end
-  H.eq(true, col(5):find("  3 ", 1, true) ~= nil and col(5):find(" - ", 1, true) ~= nil, "removed line: " .. col(5))
-  H.eq(true, col(6):find("●") ~= nil, "thread marker: " .. col(6))
+  H.eq("%#ReviewDelete#  3     %*", col(4))
+  H.eq("%#ReviewAdd#      3 %*", col(5))
+  H.eq("%#ReviewLineNr#  1   1 %*", col(2))
 end)
 
 H.test("the thread is drawn in full under its line, wrapped, as markdown", function()
-  local box = virt_texts(main(), 6)
-  H.eq(true, box[1]:find("Review Agent") ~= nil, box[1])
-  H.eq(true, box[2]:find("^│ Minor: last can be nil") ~= nil, "delimiters hidden: " .. box[2])
+  local box = virt_texts(main(), 5)
+  H.eq(true, box[1]:find("^%s+╭ Review Agent") ~= nil, "indented to the code: " .. box[1])
+  H.eq(true, box[2]:find("│ Minor: last can be nil", 1, true) ~= nil, "delimiters hidden: " .. box[2])
   H.eq(true, #box >= 3, "body wrapped onto more than one line")
-  H.eq("╰", box[#box])
+  H.eq("╰", vim.trim(box[#box]))
 end)
 
 H.test("syntax and word-diff highlights land on code rows", function()
-  local marks = vim.api.nvim_buf_get_extmarks(main(), -1, { 5, 0 }, { 5, -1 }, { details = true })
+  local marks = vim.api.nvim_buf_get_extmarks(main(), -1, { 4, 0 }, { 4, -1 }, { details = true })
   local groups = {}
   for _, m in ipairs(marks) do
     if m[4].hl_group then
@@ -212,12 +219,12 @@ H.test("threads go to quickfix pointing into the group buffer", function()
   view.quickfix(S, false)
   local qf = vim.fn.getqflist()
   H.eq(1, #qf)
-  H.eq({ main(), 6 }, { qf[1].bufnr, qf[1].lnum })
+  H.eq({ main(), 5 }, { qf[1].bufnr, qf[1].lnum })
 end)
 
 H.test("a comment on a removed line writes side: old with its context", function()
   vim.api.nvim_set_current_win(S.wins.main)
-  view.comment(S, 5, 5)
+  view.comment(S, 4, 4)
   vim.api.nvim_buf_set_lines(0, 0, -1, false, { "Why drop first alone?" })
   vim.cmd("stopinsert")
   vim.cmd("write")
@@ -238,12 +245,12 @@ end)
 
 H.test("reply appends to the thread and resolve renames it", function()
   vim.api.nvim_set_current_win(S.wins.main)
-  vim.api.nvim_win_set_cursor(S.wins.main, { 6, 0 })
+  vim.api.nvim_win_set_cursor(S.wins.main, { 5, 0 })
   view.reply(S)
   vim.api.nvim_buf_set_lines(0, 0, -1, false, { "Fixed with compact." })
   vim.cmd("stopinsert")
   vim.cmd("write")
-  vim.api.nvim_win_set_cursor(S.wins.main, { 6, 0 })
+  vim.api.nvim_win_set_cursor(S.wins.main, { 5, 0 })
   view.toggle_resolved(S)
   local path = repo .. "/.code-review/resolved_2026-12-11-090000-001.md"
   H.eq(1, vim.fn.filereadable(path))
@@ -256,8 +263,8 @@ H.test("split layout aligns both panes row for row", function()
   view.toggle_layout(S)
   local l, r = lines(V().bufs.left), lines(V().bufs.right)
   H.eq(#l, #r)
-  H.eq("    first", l[5])
-  H.eq("    [first, last].join(' ')", r[5])
+  H.eq("    first", l[4])
+  H.eq("    [first, last].join(' ')", r[4])
   H.eq({ true, true }, { vim.wo[S.wins.left].scrollbind, vim.wo[S.wins.right].scrollbind })
   H.eq({ V().bufs.left, V().bufs.right }, { vim.api.nvim_win_get_buf(S.wins.left), vim.api.nvim_win_get_buf(S.wins.right) })
   -- The removed file has filler on the new side.
@@ -268,7 +275,7 @@ H.test("toggling back restores one unified pane", function()
   view.toggle_layout(S)
   H.eq(nil, S.wins.left)
   H.eq(main(), vim.api.nvim_win_get_buf(S.wins.main))
-  H.eq(11, #lines(main()))
+  H.eq(9, #lines(main()))
 end)
 
 H.test("a thread written by an agent appears without a reload", function()
@@ -294,7 +301,7 @@ H.test("a thread written by an agent appears without a reload", function()
   settle(function()
     return #S.placed == 3
   end, "the watcher to pick up the new thread")
-  H.eq(true, V().thread_rows[10] ~= nil, vim.inspect(vim.tbl_keys(V().thread_rows)))
+  H.eq(true, V().thread_rows[9] ~= nil, vim.inspect(vim.tbl_keys(V().thread_rows)))
 end)
 
 H.test("a grouping shows one group at a time, and ]g moves to the next", function()
@@ -318,14 +325,16 @@ H.test("a grouping shows one group at a time, and ]g moves to the next", functio
   end
   require("review.view")._apply_grouped(S, doc)
   H.eq("g0", S.current)
-  H.eq({ "Join first and last", "app/user.rb" }, vim.list_slice(lines(main()), 1, 2))
-  H.eq(true, not vim.tbl_contains(lines(main()), "old.txt"), "only this group's files")
+  H.eq({ "", "class User" }, vim.list_slice(lines(main()), 1, 2))
+  H.eq(true, not vim.tbl_contains(lines(main()), "gone"), "only this group's files")
   H.eq(nil, S.views.all, "the ungrouped view is gone")
   vim.api.nvim_set_current_win(S.wins.main)
   view.next_group(S, 1)
   H.eq("g1", S.current)
   H.eq(S.views.g1.bufs.main, vim.api.nvim_win_get_buf(S.wins.main))
-  H.eq({ "Drop old.txt", "old.txt", "gone" }, lines(main()))
+  H.eq({ "", "gone" }, lines(main()))
+  local side = table.concat(lines(S.bufs.sidebar), "\n")
+  H.eq(true, side:find("▸ 1. Join first and last\n    1 files · 1 hunks · +1 −1", 1, true) ~= nil, side)
 end)
 
 H.test("]r moves across groups to the next thread", function()

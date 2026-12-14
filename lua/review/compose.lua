@@ -1,6 +1,7 @@
 -- Turn a model into display rows. Pure: no buffers, no windows.
 --
--- Row kinds: group, file, gap, more, ctx, foreign, del, add.
+-- Row kinds: group, gap, more, ctx, foreign, del, add (pair in split).
+-- The first row of each file block carries `file_start`.
 -- `foreign` is a context line that another group's hunk added: it has no
 -- old-side counterpart.
 local M = {}
@@ -167,10 +168,17 @@ function Builder:file_block(g, file, own, anchors)
   local all = m.hunks_of_file[file]
   local sides = self.sides(file) or { new = {} }
   local f = m.files[file]
-  self:row({ kind = "file", group = g.id, file = file }, file)
+  -- The file's name is drawn above its first row, so mark that row.
+  local first = #self.rows + 1
+  local function finish()
+    if #self.rows < first then
+      self:row({ kind = "gap", group = g.id, file = file }, "no content change")
+    end
+    self.rows[first].file_start = true
+  end
   if f.binary then
     self:row({ kind = "gap", group = g.id, file = file }, "binary file")
-    return
+    return finish()
   end
   local n_new = #(sides.new or {})
   local ws = windows(own, anchors, all, self.ctx, n_new)
@@ -205,6 +213,7 @@ function Builder:file_block(g, file, own, anchors)
     emit_at(w.hi + 1)
     prev_hi = w.hi
   end
+  finish()
 end
 
 function Builder:hunk_list(g, ids, anchors_of)
@@ -249,7 +258,8 @@ function M.compose(model, opts)
   }, Builder)
   local anchors = opts.anchors or {}
   for _, g in ipairs(opts.groups or model.groups) do
-    b.group_rows[g.id] = b:row({ kind = "group", group = g.id }, g.label)
+    -- Blank: the winbar names the group, and its description hangs below.
+    b.group_rows[g.id] = b:row({ kind = "group", group = g.id }, "")
     b:hunk_list(g, g.hunks, anchors[g.id] or {})
     if #g.folded > 0 then
       local start = b:row(

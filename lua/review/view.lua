@@ -185,9 +185,10 @@ local function index_rows(V)
     idx[k] = idx[k] or row
   end
   for i, r in ipairs(V.out.rows) do
-    if r.kind == "file" then
+    if r.file_start then
       files[r.file] = files[r.file] or i
-    elseif r.kind == "pair" then
+    end
+    if r.kind == "pair" then
       if r.l.kind ~= "filler" then
         add(r.file, "old", r.l.line, i)
       end
@@ -304,22 +305,28 @@ local function sides_of(S)
   return S.layout == "split" and { "left", "right" } or { "main" }
 end
 
---- Cells the status column takes: "old new sign " in unified, "line sign "
---- in each split pane. getwininfo's textoff lags a fresh window, so compute.
+--- Cells the status column takes: "old new " in unified, "line " in each
+--- split pane. getwininfo's textoff lags a fresh window, so compute.
 local function gutter(S, side)
   local w = S.numw or 4
-  return side == "main" and w * 2 + 4 or w + 3
+  return side == "main" and w * 2 + 2 or w + 1
 end
 
 --- Where prose wraps in a pane: the pane's text width, capped so a wide
 --- terminal does not stretch a paragraph across it.
-local function prose_width(S, side)
+--- `leftcol`: the text starts at the window's left edge, not after the gutter.
+local function prose_width(S, side, leftcol)
   local win = S.wins[side]
   if not win or not vim.api.nvim_win_is_valid(win) then
     return S.opts.prose_width
   end
-  local avail = vim.api.nvim_win_get_width(win) - gutter(S, side) - 1
+  local avail = vim.api.nvim_win_get_width(win) - (leftcol and 0 or gutter(S, side)) - 1
   return math.min(avail, S.opts.prose_width)
+end
+
+local function pane_width(S, side)
+  local win = S.wins[side]
+  return win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_width(win) or 120
 end
 
 local function new_buf(S, gid, side)
@@ -361,8 +368,6 @@ local function mark(buf, row, col, opts)
 end
 
 local LINE_HL = {
-  group = "ReviewGroupTitle",
-  file = "ReviewFileHeader",
   gap = "ReviewGap",
   more = "ReviewGap",
   del = "ReviewDelete",
@@ -458,15 +463,40 @@ local function group_text(S, g)
   return text
 end
 
---- Group description, file header bands, and thread boxes. Every pane gets
---- the same number of virtual lines at a row, so split panes stay aligned.
+--- A file's header band: path, line counts, and what happened to it.
+local function file_band(S, file, st, width)
+  local f = S.model.files[file]
+  local what = DISPOSITION[f.disposition] or ""
+  if f.old_path then
+    what = "renamed from " .. f.old_path
+  end
+  local chunks = {
+    { " " .. file, "ReviewFileHeader" },
+    { ("  +%d"):format(st.added), { "ReviewFileHeader", "ReviewAddSign" } },
+    { (" −%d"):format(st.removed), { "ReviewFileHeader", "ReviewDeleteSign" } },
+    { "  " .. what, { "ReviewFileHeader", "ReviewMeta" } },
+  }
+  local used = 0
+  for _, c in ipairs(chunks) do
+    used = used + vim.fn.strdisplaywidth(c[1])
+  end
+  chunks[#chunks + 1] = { string.rep(" ", math.max(width - used, 0)), "ReviewFileHeader" }
+  return chunks
+end
+
+--- Group description, file headers, and thread boxes, all as virtual lines
+--- under a row. They start at the window's left edge, so prose and file
+--- names are not indented by the line-number gutter. Every pane gets the
+--- same number of virtual lines at a row, so split panes stay aligned.
 local function decorate(S, V)
   local sides = sides_of(S)
+  local below = {}
   for _, side in ipairs(sides) do
     vim.api.nvim_buf_clear_namespace(V.bufs[side], ns_deco, 0, -1)
+    below[side] = {}
   end
-  local function put(side, row, opts)
-    pcall(vim.api.nvim_buf_set_extmark, V.bufs[side], ns_deco, row - 1, 0, opts)
+  local function add(side, row, lines)
+    below[side][row] = vim.list_extend(below[side][row] or {}, lines)
   end
   local function blank(n)
     local l = {}
@@ -475,59 +505,56 @@ local function decorate(S, V)
     end
     return l
   end
-  local idx, g = group_index(S, V.group)
+  local _, g = group_index(S, V.group)
   local stats = group_stats(S, g)
-  local tags = { ("%d/%d"):format(idx, #S.model.groups), g.effort }
-  if g.role then
-    tags[#tags + 1] = g.role
-  end
-  tags[#tags + 1] = ("%d files · %d hunks · +%d −%d"):format(#stats.order, stats.hunks, stats.added, stats.removed)
+  local top = V.out.group_rows[g.id]
   for _, side in ipairs(sides) do
-    local lines = prose(group_text(S, g), prose_width(S, side), { "  ", "ReviewProse" })
-    table.insert(lines, 1, { { "  " .. table.concat(tags, " · "), EFFORT_HL[g.effort] or "ReviewMeta" } })
-    lines[#lines + 1] = { { "", "Normal" } }
-    put(side, V.out.group_rows[g.id], { virt_lines = lines })
+    add(side, top, prose(group_text(S, g), prose_width(S, side, true), { " ", "ReviewProse" }))
   end
 
-  for i, r in ipairs(V.out.rows) do
-    if r.kind == "file" then
-      local f = S.model.files[r.file]
-      local st = stats.files[r.file] or { added = 0, removed = 0 }
-      local what = DISPOSITION[f.disposition] or ""
-      if f.old_path then
-        what = "renamed from " .. f.old_path
-      end
-      for _, side in ipairs(sides) do
-        local win = S.wins[side]
-        local width = win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_width(win) or 120
-        -- A rule above every file but one directly under the group header.
-        if i > 1 and V.out.rows[i - 1].kind ~= "group" then
-          put(side, i, { virt_lines = { { { "", "Normal" } }, { { string.rep("─", width), "ReviewFileRule" } } }, virt_lines_above = true })
-        end
-        put(side, i, {
-          virt_text = {
-            { ("  +%d"):format(st.added), "ReviewAddSign" },
-            { (" −%d"):format(st.removed), "ReviewDeleteSign" },
-            { "  " .. what, "ReviewMeta" },
-          },
-        })
-      end
-    end
-  end
-
+  -- Threads before file headers: a box under a file's last line comes
+  -- before the next file's header.
   V.thread_rows = {}
   for _, p in ipairs(S.placed) do
     if p.group == V.group and p.state ~= "orphaned" then
       local row = find_row(V, p.thread.file, p.thread.side, p.line_end)
       if row then
         local own = S.layout ~= "split" and "main" or (p.thread.side == "old" and "left" or "right")
-        local box = thread_box(p, prose_width(S, own))
+        local indent = { string.rep(" ", gutter(S, own)), "Normal" }
+        local box = vim.tbl_map(function(l)
+          return vim.list_extend({ indent }, l)
+        end, thread_box(p, prose_width(S, own)))
         for _, side in ipairs(sides) do
-          put(side, row, { virt_lines = side == own and box or blank(#box) })
+          add(side, row, side == own and box or blank(#box))
         end
         V.thread_rows[row] = V.thread_rows[row] or {}
         table.insert(V.thread_rows[row], { placed = p, row = row })
       end
+    end
+  end
+
+  for i, r in ipairs(V.out.rows) do
+    if r.file_start then
+      local st = stats.files[r.file] or { added = 0, removed = 0 }
+      for _, side in ipairs(sides) do
+        local width = pane_width(S, side)
+        local lines = { { { "", "Normal" } } }
+        -- A rule between files; the first file sits under the description.
+        if i - 1 ~= top then
+          lines[#lines + 1] = { { string.rep("─", width), "ReviewFileRule" } }
+        end
+        lines[#lines + 1] = file_band(S, r.file, st, width)
+        add(side, i - 1, lines)
+      end
+    end
+  end
+
+  for _, side in ipairs(sides) do
+    for row, lines in pairs(below[side]) do
+      pcall(vim.api.nvim_buf_set_extmark, V.bufs[side], ns_deco, row - 1, 0, {
+        virt_lines = lines,
+        virt_lines_leftcol = true,
+      })
     end
   end
 end
@@ -745,16 +772,16 @@ function M.statuscol()
   if not r then
     return blank
   end
-  local here = V.thread_rows and V.thread_rows[lnum]
-  local thread = here and "%#ReviewActionRequired#●%*" or nil
   local function num(n)
     return n and ("%" .. w .. "d"):format(n) or string.rep(" ", w)
   end
+  -- Removed and added lines say so by their background, numbers included.
+  local function hl(kind)
+    return kind == "del" and "%#ReviewDelete#" or kind == "add" and "%#ReviewAdd#" or "%#ReviewLineNr#"
+  end
   if side == "main" then
-    local sign = ({ del = "-", add = "+", foreign = "~" })[r.kind] or " "
     if r.kind == "del" or r.kind == "add" or r.kind == "ctx" or r.kind == "foreign" then
-      local hl = r.kind == "del" and "%#ReviewDelete#" or r.kind == "add" and "%#ReviewAdd#" or "%#ReviewLineNr#"
-      return hl .. num(r.old) .. " " .. num(r.new) .. "%* " .. (thread or sign) .. " "
+      return hl(r.kind) .. num(r.old) .. " " .. num(r.new) .. " %*"
     end
     return blank
   end
@@ -765,9 +792,7 @@ function M.statuscol()
   if cell.kind == "filler" then
     return blank
   end
-  local sign = ({ del = "-", add = "+", foreign = "~" })[cell.kind] or " "
-  local own = thread and ((side == "left") == (here[1].placed.thread.side == "old"))
-  return "%#ReviewLineNr#" .. num(cell.line) .. "%* " .. (own and thread or sign) .. " "
+  return hl(cell.kind) .. num(cell.line) .. " %*"
 end
 
 function M.foldtext()
@@ -836,7 +861,7 @@ function M.sidebar(S)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return
   end
-  local lines, marks, rows = {}, {}, {}
+  local lines, marks, spans, rows = {}, {}, {}, {}
   local function add(text, hl, target)
     lines[#lines + 1] = text
     if hl then
@@ -844,27 +869,18 @@ function M.sidebar(S)
     end
     rows[#lines] = target
   end
-  add(S.title, "Title")
-  add(("diff: %s · %s"):format(S.model and S.model.diff_algorithm or "myers", S.status or ""), "ReviewMeta")
-  local open, outside, orphaned = 0, 0, 0
-  for _, p in ipairs(S.placed or {}) do
-    if p.thread.status ~= "resolved" then
-      open = open + 1
-      if p.state == "orphaned" then
-        orphaned = orphaned + 1
-      elseif p.state == "outside" then
-        outside = outside + 1
+  --- Append `+a −r` to the last line, coloured, then any extra chunks.
+  local function stat(a, r, extra)
+    local n = #lines
+    for _, c in ipairs({ { ("+%d"):format(a), "ReviewAddSign" }, { " " }, { ("−%d"):format(r), "ReviewDeleteSign" }, unpack(extra or {}) }) do
+      local s = #lines[n]
+      lines[n] = lines[n] .. c[1]
+      if c[2] then
+        spans[#spans + 1] = { n, s, #lines[n], c[2] }
       end
     end
   end
-  add(
-    ("threads: %d open%s%s"):format(
-      open,
-      orphaned > 0 and (", %d orphaned"):format(orphaned) or "",
-      outside > 0 and (", %d outside the diff"):format(outside) or ""
-    ),
-    open > 0 and "ReviewActionRequired" or "ReviewMeta"
-  )
+  add(S.title, "Title")
   add("")
   local current_row
   if S.model then
@@ -883,21 +899,20 @@ function M.sidebar(S)
         current_row = #lines
         marks[#marks + 1] = { #lines, "ReviewCurrent" }
       end
-      local tags = { g.effort, ("%d files"):format(#st.order), ("%d hunks"):format(st.hunks), ("+%d −%d"):format(st.added, st.removed) }
-      if counts[g.id] then
-        tags[#tags + 1] = ("%d threads"):format(counts[g.id])
-      end
-      add("    " .. table.concat(tags, " · "), "ReviewMeta", target)
       if is_current then
         for _, node in ipairs(file_tree(st.order)) do
           local indent = string.rep("  ", node.depth + 2)
           if node.path then
             local fs = st.files[node.path]
-            add(("%s%s  +%d −%d"):format(indent, node.name, fs.added, fs.removed), nil, { group = g.id, file = node.path })
+            add(indent .. node.name .. "  ", nil, { group = g.id, file = node.path })
+            stat(fs.added, fs.removed)
           else
             add(indent .. node.name, "ReviewDir", target)
           end
         end
+      else
+        add(("    %d files · %d hunks · "):format(#st.order, st.hunks), "ReviewMeta", target)
+        stat(st.added, st.removed, counts[g.id] and { { (" · %d threads"):format(counts[g.id]), "ReviewActionRequired" } })
       end
     end
   end
@@ -907,6 +922,9 @@ function M.sidebar(S)
   vim.api.nvim_buf_clear_namespace(buf, ns_side, 0, -1)
   for _, m in ipairs(marks) do
     pcall(vim.api.nvim_buf_set_extmark, buf, ns_side, m[1] - 1, 0, { line_hl_group = m[2] })
+  end
+  for _, s in ipairs(spans) do
+    pcall(vim.api.nvim_buf_set_extmark, buf, ns_side, s[1] - 1, s[2], { end_col = s[3], hl_group = s[4], priority = 200 })
   end
   S.sidebar_rows = rows
   local win = S.wins.sidebar
@@ -1048,8 +1066,22 @@ function M.next_hunk(S, dir)
   jump(S, starts, dir)
 end
 
+--- Scroll so a file's header is at the top. The header hangs below the row
+--- before the file, so that row is the top line.
+local function file_to_top(S, row)
+  for _, p in ipairs(panes(S)) do
+    if p.win and vim.api.nvim_win_is_valid(p.win) then
+      vim.api.nvim_win_call(p.win, function()
+        vim.fn.winrestview({ topline = math.max(row - 1, 1), topfill = 0 })
+      end)
+    end
+  end
+end
+
 function M.next_file(S, dir)
-  jump(S, vim.tbl_values(S.views[S.current].file_rows), dir)
+  if jump(S, vim.tbl_values(S.views[S.current].file_rows), dir) then
+    file_to_top(S, vim.api.nvim_win_get_cursor(0)[1])
+  end
 end
 
 --- Next thread in this group, then in the groups after it.
@@ -1410,7 +1442,7 @@ function M.select(S)
   local p = panes(S)[#panes(S)]
   if target.file and p.win and vim.api.nvim_win_is_valid(p.win) then
     vim.api.nvim_set_current_win(p.win)
-    vim.cmd("normal! zt")
+    file_to_top(S, row)
   end
 end
 

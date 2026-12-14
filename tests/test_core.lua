@@ -168,12 +168,13 @@ H.test("unified: context, hunks and a gap between distant hunks", function()
   local hs = { hunk("h0", 2, 1, 2, 1, { "b" }, { "B" }), hunk("h1", 10, 1, 10, 2, { "j" }, { "J", "k" }) }
   local m = fake_model({ "f" }, hs, { { id = "g", label = "G", hunks = { "h0", "h1" }, folded = {} } })
   local out = compose.compose(m, { layout = "unified", context = 1, sides = sides })
-  H.eq({ "G", "f", "a", "b", "B", "c", "⋯ 5 lines", "i", "j", "J", "k" }, out.text)
+  H.eq({ "", "a", "b", "B", "c", "⋯ 5 lines", "i", "j", "J", "k" }, out.text)
+  H.eq({ true, nil }, { out.rows[2].file_start, out.rows[3].file_start })
   local kinds = vim.tbl_map(function(r)
     return r.kind
   end, out.rows)
-  H.eq({ "group", "file", "ctx", "del", "add", "ctx", "gap", "ctx", "del", "add", "add" }, kinds)
-  H.eq({ 3, 3 }, { out.rows[6].old, out.rows[6].new })
+  H.eq({ "group", "ctx", "del", "add", "ctx", "gap", "ctx", "del", "add", "add" }, kinds)
+  H.eq({ 3, 3 }, { out.rows[5].old, out.rows[5].new })
 end)
 
 H.test("a context line another group added is foreign, with no old line", function()
@@ -191,8 +192,8 @@ H.test("a context line another group added is foreign, with no old line", functi
     end,
   })
   -- Group 1 shows h0 with two context lines after it: c, then "new" from g2.
-  H.eq({ "1", "f", "a", "b", "B", "c", "new" }, vim.list_slice(out.text, 1, 7))
-  H.eq({ "foreign", nil }, { out.rows[7].kind, out.rows[7].old })
+  H.eq({ "", "a", "b", "B", "c", "new" }, vim.list_slice(out.text, 1, 6))
+  H.eq({ "foreign", nil }, { out.rows[6].kind, out.rows[6].old })
 end)
 
 H.test("split: removed and added lines share rows, with filler", function()
@@ -205,10 +206,10 @@ H.test("split: removed and added lines share rows, with filler", function()
       return { old = { "i", "value = 1" }, new = { "i", "value = 2", "other()" } }
     end,
   })
-  H.eq({ "G", "f", "i", "value = 1", "" }, out.left)
-  H.eq({ "G", "f", "i", "value = 2", "other()" }, out.right)
-  H.eq({ "ctx", 1 }, { out.rows[3].l.kind, out.rows[3].l.line })
-  H.eq({ "filler", "add", 3 }, { out.rows[5].l.kind, out.rows[5].r.kind, out.rows[5].r.line })
+  H.eq({ "", "i", "value = 1", "" }, out.left)
+  H.eq({ "", "i", "value = 2", "other()" }, out.right)
+  H.eq({ "ctx", 1 }, { out.rows[2].l.kind, out.rows[2].l.line })
+  H.eq({ "filler", "add", 3 }, { out.rows[4].l.kind, out.rows[4].r.kind, out.rows[4].r.line })
 end)
 
 H.test("a deleted file shows its removed lines", function()
@@ -220,15 +221,16 @@ H.test("a deleted file shows its removed lines", function()
       return { old = { "x", "y" } }
     end,
   })
-  H.eq({ "G", "f", "x", "y" }, out.text)
+  H.eq({ "", "x", "y" }, out.text)
 end)
 
 H.test("folded hunks sit under a `more` row with a fold over them", function()
   local hs = { hunk("h0", 2, 1, 2, 1, { "b" }, { "B" }), hunk("h1", 10, 1, 10, 2, { "j" }, { "J", "k" }) }
   local m = fake_model({ "f" }, hs, { { id = "g", label = "G", effort = "skim", hunks = { "h0" }, folded = { "h1" } } })
   local out = compose.compose(m, { layout = "unified", context = 0, sides = sides })
-  H.eq({ "G", "f", "b", "B", "1 more hunks of shapes shown above", "f", "j", "J", "k" }, out.text)
-  H.eq({ { 5, 9 } }, out.folds)
+  H.eq({ "", "b", "B", "1 more hunks of shapes shown above", "j", "J", "k" }, out.text)
+  H.eq({ { 4, 7 } }, out.folds)
+  H.eq(true, out.rows[5].file_start, "a folded file block marks its first row too")
 end)
 
 H.test("a thread anchor away from every hunk adds its own context window", function()
@@ -240,7 +242,7 @@ H.test("a thread anchor away from every hunk adds its own context window", funct
     sides = sides,
     anchors = { g = { f = { { side = "new", line = 7 } } } },
   })
-  H.eq({ "G", "f", "b", "B", "⋯ 4 lines", "g" }, out.text)
+  H.eq({ "", "b", "B", "⋯ 4 lines", "g" }, out.text)
 end)
 
 -- model -------------------------------------------------------------------
