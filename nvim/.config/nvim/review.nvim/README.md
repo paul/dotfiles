@@ -95,7 +95,10 @@ require("review").setup({
 
 ## Comment threads
 
-A thread is one Markdown file in `.code-review/` at the repository root. The format is the one
+A thread is one Markdown file in `.code-review/` at the root of the working tree, as
+`git rev-parse --show-toplevel` gives it. Each linked worktree therefore has its own threads: a
+review opened in a worktree reads that worktree's `.code-review/`, and the `review_comment` tool
+writes to the worktree of the file it comments on. The format is the one
 [code-review.nvim](https://github.com/choplin/code-review.nvim) uses. The file name prefix is the
 status: `action-required_`, `waiting-review_` or `resolved_`. review.nvim adds one optional
 frontmatter key, `side: old`, for a thread on a removed line. It keeps all other keys when it
