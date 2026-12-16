@@ -1399,25 +1399,25 @@ function M.keymaps(S, buf)
   map("n", "[r", function()
     M.next_thread(S, -1)
   end, "previous thread")
-  map("n", "gq", function()
+  map("n", "<leader>rl", function()
     M.quickfix(S)
   end, "threads to quickfix")
   -- Keys that act on the line under the cursor exist only in diff buffers;
   -- in the sidebar a cursor row is not a code line.
   if by_buf[buf] and by_buf[buf].side ~= "sidebar" then
-    map("n", "cc", function()
+    map("n", "<leader>rc", function()
       local r = vim.api.nvim_win_get_cursor(0)[1]
       M.comment(S, r, r)
     end, "comment on line")
-    map("x", "cc", function()
+    map("x", "<leader>rc", function()
       local a, b = vim.fn.line("v"), vim.fn.line(".")
       vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
       M.comment(S, math.min(a, b), math.max(a, b))
     end, "comment on lines")
-    map("n", "cr", function()
+    map("n", "<leader>rr", function()
       M.reply(S)
     end, "reply to thread")
-    map("n", "cx", function()
+    map("n", "<leader>ro", function()
       M.toggle_resolved(S)
     end, "resolve or reopen thread")
     map("n", "gf", function()
@@ -1428,7 +1428,7 @@ function M.keymaps(S, buf)
     local keys = {}
     for _, m in ipairs(vim.api.nvim_buf_get_keymap(buf, "n")) do
       if m.desc and vim.startswith(m.desc, "review: ") then
-        keys[#keys + 1] = ("%-4s %s"):format(m.lhs, m.desc:sub(9))
+        keys[#keys + 1] = ("%-12s %s"):format(vim.fn.keytrans(m.lhs), m.desc:sub(9))
       end
     end
     table.sort(keys)

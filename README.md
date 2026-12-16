@@ -63,10 +63,10 @@ once more, and caches only an answer that parses.
 | `]f` `[f` | Next or previous file in the group |
 | `]c` `[c` | Next or previous hunk |
 | `]r` `[r` | Next or previous comment thread, into the next group at the end |
-| `gq` | All threads to the quickfix list |
-| `cc` | Comment on the line, or on the selected lines in visual mode |
-| `cr` | Reply to the thread on the line |
-| `cx` | Resolve or reopen the thread on the line |
+| `<leader>rl` | All threads to the quickfix list |
+| `<leader>rc` | Comment on the line, or on the selected lines in visual mode |
+| `<leader>rr` | Reply to the thread on the line |
+| `<leader>ro` | Resolve or reopen the thread on the line |
 | `t` | Toggle unified and split layout |
 | `za` | Open a fold: skim groups fold all but one example of each shape |
 | `gf` | Open the file at this line |
@@ -106,7 +106,7 @@ review.nvim finds that text again:
 
 1. The text is still at its line: the thread shows there.
 2. The text is somewhere else in the file: the thread shows at the nearest match, marked `moved`.
-3. The text is gone: the thread is orphaned. It shows in the quickfix list (`gq`) only.
+3. The text is gone: the thread is orphaned. It shows in the quickfix list (`<leader>rl`) only.
 
 The quickfix list also holds threads on files outside the reviewed change.
 

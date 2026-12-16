@@ -104,7 +104,9 @@ H.test("a new review has focus in the diff, and the sidebar has no comment keys"
     end
     return false
   end
-  H.eq({ true, false }, { has(main(), "cc"), has(S.bufs.sidebar, "cc") })
+  local rc = vim.keycode("<leader>rc")
+  H.eq({ true, false }, { has(main(), rc), has(S.bufs.sidebar, rc) })
+  H.eq({ false, false }, { has(main(), "cc"), has(main(), "gq") }, "built-in keys left alone")
 end)
 
 H.test("a progress float shows while grouping runs", function()
