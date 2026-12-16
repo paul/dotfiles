@@ -6,7 +6,7 @@ import * as path from "node:path";
 const DEFAULT_AUTHOR = "Review Agent";
 const SEVERITIES = ["critical", "major", "minor", "nit"] as const;
 type Severity = (typeof SEVERITIES)[number];
-// The filename prefixes code-review.nvim uses when status_management is on.
+// The filename prefixes that carry a thread's status, which review.nvim reads.
 const STATUSES = ["action-required", "waiting-review", "resolved"] as const;
 type Status = (typeof STATUSES)[number];
 
@@ -58,16 +58,8 @@ function threadId(thread: string): string {
   return prefix ? base.slice(prefix.length + 1) : base;
 }
 
-function contextBlock(
-  absoluteFile: string,
-  file: string,
-  lineStart: number,
-  lineEnd: number,
-): string[] {
-  const lines = fs
-    .readFileSync(absoluteFile, "utf8")
-    .split("\n")
-    .slice(lineStart - 1, lineEnd);
+function contextBlock(text: string, file: string, lineStart: number, lineEnd: number): string[] {
+  const lines = text.split("\n").slice(lineStart - 1, lineEnd);
   if (lines.length === 0) return [];
   return ["## Context", "", "```" + path.extname(file).slice(1), ...lines, "```", ""];
 }
@@ -84,7 +76,7 @@ export default Plugin.define({
         description:
           "Post an inline code review comment for a specific file and line range. " +
           "The comment starts a new thread in .code-review in the file's git worktree root " +
-          "(code-review.nvim integration) so it appears as an inline annotation in the editor. " +
+          "(review.nvim integration) so it appears under its line in the review. " +
           "Always returns the finding as text regardless.",
         input: {
           type: "object",
@@ -124,6 +116,18 @@ export default Plugin.define({
                 "Thread status: action-required (the builder acts next, default) | " +
                 "waiting-review (the user acts next) | resolved",
             },
+            side: {
+              type: "string",
+              enum: ["new", "old"],
+              description:
+                "Which side the lines are on: new (the current file, default) | " +
+                "old (lines the change removed; line numbers are in the base revision)",
+            },
+            base: {
+              type: "string",
+              description:
+                "The revision the old side comes from, e.g. main or a commit sha. Required when side is old.",
+            },
           },
           required: ["file", "line_start", "line_end", "severity", "comment"],
           additionalProperties: false,
@@ -143,14 +147,37 @@ export default Plugin.define({
           const lineRef = line_start === line_end ? `${line_start}` : `${line_start}-${line_end}`;
           const inlineSummary = `- [${severityLabel}] ${file}:${lineRef}: ${comment}`;
 
+          const side = (args as { side?: "new" | "old" }).side || "new";
+          const base = (args as { base?: string }).base;
           const absoluteFile = path.resolve(directory, file);
-          if (!fs.existsSync(absoluteFile)) {
-            return {
-              content: `${inlineSummary}\n  ↳ not persisted: file not found at ${absoluteFile}`,
-            };
+          let root: string;
+          let text: string;
+          if (side === "old") {
+            if (!base) {
+              return { content: `${inlineSummary}\n  ↳ not persisted: side "old" needs a base revision` };
+            }
+            // A removed file no longer exists, so the worktree is found from the session directory.
+            root = findWorktreeRoot(directory);
+            const relative = path.relative(root, absoluteFile);
+            try {
+              text = execFileSync("git", ["-C", root, "show", `${base}:${relative}`], {
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "ignore"],
+              });
+            } catch {
+              return { content: `${inlineSummary}\n  ↳ not persisted: ${relative} not found at ${base}` };
+            }
+          } else {
+            if (!fs.existsSync(absoluteFile)) {
+              return {
+                content: `${inlineSummary}\n  ↳ not persisted: file not found at ${absoluteFile}`,
+              };
+            }
+            root = findWorktreeRoot(path.dirname(absoluteFile));
+            text = fs.readFileSync(absoluteFile, "utf8");
           }
 
-          const reviewDir = path.join(findWorktreeRoot(path.dirname(absoluteFile)), ".code-review");
+          const reviewDir = path.join(root, ".code-review");
           fs.mkdirSync(reviewDir, { recursive: true });
 
           const now = new Date();
@@ -166,9 +193,11 @@ export default Plugin.define({
             `time: ${timestamp}`,
             `author: ${author}`,
             `thread_id: ${id}_thread`,
+            // review.nvim reads this to place the thread on a removed line.
+            ...(side === "old" ? ["side: old"] : []),
             "---",
             "",
-            ...contextBlock(absoluteFile, file, line_start, line_end),
+            ...contextBlock(text, file, line_start, line_end),
             "## Comments",
             "",
             `### ${author} - ${timestamp}`,
@@ -186,7 +215,7 @@ export default Plugin.define({
         name: "review_reply",
         description:
           "Reply to a code review thread in .code-review and set the thread's status. " +
-          "The reply appears in the thread in code-review.nvim.",
+          "The reply appears in the thread in review.nvim.",
         input: {
           type: "object",
           properties: {
