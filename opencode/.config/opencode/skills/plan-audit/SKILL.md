@@ -58,14 +58,19 @@ The caller gives you:
   text and the rule it breaks. Drop a finding with no quote.
 - Do not report a style preference that no doc states.
 - Do not report what the project's CI or linters enforce.
+- A defect that exists without the plan's change is not a plan finding, unless the change makes it
+  worse. List it under "Existing defects".
 
 ## Classes
 
-- **Mechanical:** one right answer. Give the exact plan change.
+- **Mechanical:** one right answer. Give the exact plan change. A change that adds a state, a
+  table, a queue, a job or a deploy step that the goal does not name is never mechanical.
 - **Taste:** reasonable choices differ. Give the options, recommend one, and say why.
 - **User challenge:** the fix changes the goal's scope or a user decision, or the goal is
-  ambiguous and the source cannot settle it. Give the question, your default answer, and what
-  changes with each answer.
+  ambiguous and the source cannot settle it. A fix that adds a state, a table, a queue, a job or a
+  deploy step that the goal does not name changes the scope. Give the question, your default
+  answer, and what changes with each answer. For an added mechanism, the default answer is the
+  smallest cut to the goal that removes the need for it.
 
 ## Output
 
@@ -81,9 +86,12 @@ Verdict: clean | findings
 ### User challenges
 1. <question>. Default: <answer>. Evidence: <quote>.
 
+### Existing defects
+- <defect>. Evidence: <quote>.
+
 ### Premises checked
 - <premise>: confirmed at <file:line>
 ```
 
-The verdict is `clean` when there is no mechanical or taste finding. User challenges do not change
-the verdict.
+The verdict is `clean` when there is no mechanical or taste finding. User challenges and existing
+defects do not change the verdict.

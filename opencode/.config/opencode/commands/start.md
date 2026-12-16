@@ -59,8 +59,15 @@ Run the audit for 3 rounds at most:
    - The decisions the user made in this session.
    - The user challenges already raised.
 2. If the verdict is `clean`, stop the loop.
-3. Apply each mechanical finding to the plan. For each taste finding, apply the recommendation and
-   record the pick. Add each user challenge to "Questions for you". Do not decide user challenges.
+3. Sort the findings before you change the plan:
+   - A finding whose fix adds a state, a table, a queue, a job or a deploy step that the goal does
+     not name is a user challenge, whatever class the critic gave it.
+   - A finding about a defect that exists without this change is an existing defect. Record it,
+     and do not change the plan for it.
+
+   Then apply each mechanical finding to the plan. For each taste finding, apply the
+   recommendation and record the pick. Add each user challenge to "Questions for you". Do not
+   decide user challenges.
 4. If this was round 3, stop the loop. Do not revise the plan again. The round 3 findings are
    unresolved, which signals ambiguity in the goal or the plan.
 5. Otherwise, run the next round.
@@ -73,6 +80,7 @@ Show the plan, then an "Audit" section:
 - The changes the audit made to the plan.
 - The taste picks, each with the other option.
 - "Questions for you": the user challenges.
+- "Existing defects": the defects the audit found that exist without this change.
 - If round 3 still had findings: those findings, with the note that the audit did not converge.
 
 Do not ask for approval, and do not describe the next steps. End with the plan, the audit, or open
